@@ -257,12 +257,16 @@ enum GlobMatchMode {
     RelativeSuffix {
         exact: Pattern,
         suffix: Pattern,
+        base_exact: Option<Pattern>,
+        base_suffix: Option<Pattern>,
         plain_suffix: Option<String>,
     },
     /// Absolute or `~`-expanded pattern (e.g. `/etc/**`, `~/.ssh/*`).
     Absolute {
         pattern: Pattern,
+        base_pattern: Option<Pattern>,
         plain_prefix: Option<String>,
+        static_prefix: String,
     },
 }
 
@@ -273,8 +277,25 @@ pub struct CompiledGlob {
     mode: GlobMatchMode,
 }
 
-fn has_glob_meta(s: &str) -> bool {
+pub(crate) fn has_glob_meta(s: &str) -> bool {
     s.contains('*') || s.contains('?') || s.contains('[')
+}
+
+/// Extract the longest leading path prefix of an absolute normalised glob that contains
+/// no glob metacharacters (e.g. `/etc/**` -> `/etc`, `/workspace/readonly` -> `/workspace/readonly`).
+fn static_absolute_prefix(norm: &str) -> String {
+    let mut kept = Vec::new();
+    for comp in norm.split('/').filter(|c| !c.is_empty()) {
+        if has_glob_meta(comp) {
+            break;
+        }
+        kept.push(comp);
+    }
+    if kept.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", kept.join("/"))
+    }
 }
 
 impl CompiledGlob {
@@ -289,16 +310,33 @@ impl CompiledGlob {
             let norm = path::normpath(&expanded);
             let pattern =
                 Pattern::new(&norm).map_err(|e| format!("invalid glob pattern '{raw}': {e}"))?;
+            // A trailing `/**` pattern (e.g. `/etc/**`) must also match the base directory (`/etc`).
+            let base_dir = norm
+                .strip_suffix("/**")
+                .map(|b| if b.is_empty() { "/" } else { b });
+            let base_pattern = match base_dir {
+                Some(b) => Some(
+                    Pattern::new(b).map_err(|e| format!("invalid glob pattern '{raw}': {e}"))?,
+                ),
+                None => None,
+            };
             let plain_prefix = if !has_glob_meta(&norm) {
-                Some(norm)
+                Some(norm.clone())
+            } else if let Some(b) = base_dir
+                && !has_glob_meta(b)
+            {
+                Some(b.to_string())
             } else {
                 None
             };
+            let static_prefix = static_absolute_prefix(&norm);
             Ok(Self {
                 raw: raw.to_string(),
                 mode: GlobMatchMode::Absolute {
                     pattern,
+                    base_pattern,
                     plain_prefix,
+                    static_prefix,
                 },
             })
         } else if trimmed.contains('/') {
@@ -308,8 +346,26 @@ impl CompiledGlob {
             let suffix_pat = format!("**/{norm}");
             let suffix = Pattern::new(&suffix_pat)
                 .map_err(|e| format!("invalid glob pattern '{raw}': {e}"))?;
+            let base_dir = norm.strip_suffix("/**").filter(|b| !b.is_empty());
+            let base_exact = match base_dir {
+                Some(b) => Some(
+                    Pattern::new(b).map_err(|e| format!("invalid glob pattern '{raw}': {e}"))?,
+                ),
+                None => None,
+            };
+            let base_suffix = match base_dir {
+                Some(b) => Some(
+                    Pattern::new(&format!("**/{b}"))
+                        .map_err(|e| format!("invalid glob pattern '{raw}': {e}"))?,
+                ),
+                None => None,
+            };
             let plain_suffix = if !has_glob_meta(&norm) {
                 Some(norm)
+            } else if let Some(b) = base_dir
+                && !has_glob_meta(b)
+            {
+                Some(b.to_string())
             } else {
                 None
             };
@@ -318,6 +374,8 @@ impl CompiledGlob {
                 mode: GlobMatchMode::RelativeSuffix {
                     exact,
                     suffix,
+                    base_exact,
+                    base_suffix,
                     plain_suffix,
                 },
             })
@@ -331,25 +389,46 @@ impl CompiledGlob {
         }
     }
 
-    /// Return `true` if `candidate` (resolved path) matches this glob.
+    /// Return `true` if `candidate` matches this glob either lexically or after
+    /// resolving symlinks via [`path::canonicalise_with_existing_ancestor`].
     ///
     /// When `match_prefix_dir` is `true`, a plain directory path without wildcards
     /// also matches any path strictly underneath it (`path::is_under`).
     pub fn matches(&self, candidate: &str, match_prefix_dir: bool) -> bool {
-        let norm_candidate = path::normpath(&path::expanduser(candidate));
+        let norm_lexical = path::normpath(&path::expanduser(candidate));
+        if self.matches_normalised(&norm_lexical, match_prefix_dir) {
+            return true;
+        }
+        let resolved = path::canonicalise_with_existing_ancestor(candidate);
+        resolved != norm_lexical && self.matches_normalised(&resolved, match_prefix_dir)
+    }
+
+    fn matches_normalised(&self, norm_candidate: &str, match_prefix_dir: bool) -> bool {
         match &self.mode {
             GlobMatchMode::Basename { pattern } => {
-                let base = path::basename(&norm_candidate);
+                let base = path::basename(norm_candidate);
                 (!base.is_empty() && pattern.matches_with(&base, GLOB_MATCH_OPTIONS))
-                    || pattern.matches_with(&norm_candidate, GLOB_MATCH_OPTIONS)
+                    || pattern.matches_with(norm_candidate, GLOB_MATCH_OPTIONS)
             }
             GlobMatchMode::RelativeSuffix {
                 exact,
                 suffix,
+                base_exact,
+                base_suffix,
                 plain_suffix,
             } => {
-                if exact.matches_with(&norm_candidate, GLOB_MATCH_OPTIONS)
-                    || suffix.matches_with(&norm_candidate, GLOB_MATCH_OPTIONS)
+                if exact.matches_with(norm_candidate, GLOB_MATCH_OPTIONS)
+                    || suffix.matches_with(norm_candidate, GLOB_MATCH_OPTIONS)
+                {
+                    return true;
+                }
+                if let Some(be) = base_exact
+                    && be.matches_with(norm_candidate, GLOB_MATCH_OPTIONS)
+                {
+                    return true;
+                }
+                if let Some(bs) = base_suffix
+                    && bs.matches_with(norm_candidate, GLOB_MATCH_OPTIONS)
                 {
                     return true;
                 }
@@ -357,6 +436,8 @@ impl CompiledGlob {
                     let needle = format!("/{ps}/");
                     if norm_candidate.contains(&needle)
                         || norm_candidate.starts_with(&format!("{ps}/"))
+                        || norm_candidate == ps
+                        || norm_candidate.ends_with(&format!("/{ps}"))
                     {
                         return true;
                     }
@@ -365,17 +446,43 @@ impl CompiledGlob {
             }
             GlobMatchMode::Absolute {
                 pattern,
+                base_pattern,
                 plain_prefix,
+                ..
             } => {
-                if pattern.matches_with(&norm_candidate, GLOB_MATCH_OPTIONS) {
+                if pattern.matches_with(norm_candidate, GLOB_MATCH_OPTIONS) {
+                    return true;
+                }
+                if let Some(bp) = base_pattern
+                    && bp.matches_with(norm_candidate, GLOB_MATCH_OPTIONS)
+                {
                     return true;
                 }
                 if match_prefix_dir && let Some(prefix) = plain_prefix {
-                    return path::is_under(&norm_candidate, prefix);
+                    return path::is_under(norm_candidate, prefix);
                 }
                 false
             }
         }
+    }
+
+    /// Return `true` if `target` (lexically or after symlink canonicalisation) is equal to
+    /// or an ancestor directory of this glob's protected static prefix.
+    ///
+    /// Used to block destructive directory/tree operations such as `rm -rf /workspace`
+    /// when `/workspace/readonly` is protected.
+    pub fn is_ancestor_of_protected(&self, target: &str) -> bool {
+        let GlobMatchMode::Absolute { static_prefix, .. } = &self.mode else {
+            return false;
+        };
+        let norm_target = path::normpath(&path::expanduser(target));
+        if path::is_abs(&norm_target) && path::is_under(static_prefix, &norm_target) {
+            return true;
+        }
+        let resolved_target = path::canonicalise_with_existing_ancestor(target);
+        resolved_target != norm_target
+            && path::is_abs(&resolved_target)
+            && path::is_under(static_prefix, &resolved_target)
     }
 }
 

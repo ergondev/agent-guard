@@ -9,6 +9,12 @@ use crate::path;
 use crate::protocol::{HookEvent, HookRequest};
 use serde_json::Value;
 
+/// Maximum number of path arguments collected from a single shell command.
+pub const MAX_COMMAND_PATH_ARGS: usize = 512;
+
+/// Maximum cumulative byte length of path arguments collected from a single shell command (256 KiB).
+pub const MAX_COMMAND_PATH_BYTES: usize = 262_144;
+
 /// A triggered built-in guard finding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GuardHit {
@@ -34,6 +40,17 @@ const READ_TOOLS: &[&str] = &[
     "tail",
     "file_read",
 ];
+
+/// Grep-like search tools whose file-filter parameters (`glob`, `include`, `file_pattern`)
+/// must be checked against `secret_read`.
+const GREP_TOOLS: &[&str] = &["grep", "grep_search", "ripgrep", "search"];
+
+/// Glob-like file-discovery tools whose `pattern` / `glob` parameters must be checked
+/// against `secret_read`.
+const GLOB_TOOLS: &[&str] = &["glob", "find_by_name"];
+
+/// Patch tools whose unified patch text contains `*** Update/Add/Delete/Move` target paths.
+const PATCH_TOOLS: &[&str] = &["apply_patch", "patch"];
 
 /// File-write, edit, and delete tool names inspected by `protected_paths`.
 const WRITE_TOOLS: &[&str] = &[
@@ -72,6 +89,7 @@ const MUTATING_ALL_ARGS_COMMANDS: &[&str] = &[
 const PATH_INPUT_KEYS: &[&str] = &[
     "file_path",
     "path",
+    "absolute_path",
     "target_file",
     "destination",
     "source",
@@ -79,6 +97,30 @@ const PATH_INPUT_KEYS: &[&str] = &[
     "directory",
     "paths",
 ];
+
+/// Tool input JSON keys that may carry `apply_patch` text.
+const PATCH_TEXT_KEYS: &[&str] = &[
+    "patch",
+    "input",
+    "patchText",
+    "patch_text",
+    "content",
+    "text",
+];
+
+/// Return `true` if `s` contains unresolved shell expansion or glob metacharacters.
+pub fn has_unresolved_shell_expansion(s: &str) -> bool {
+    s.bytes()
+        .any(|b| matches!(b, b'*' | b'?' | b'[' | b'{' | b'$' | b'`'))
+}
+
+/// Outcome of resolving a single shell path argument with fail-closed tracking.
+enum ExtractedPath {
+    Resolved(String),
+    UnresolvedExpansion(String),
+    UnknownCwd(String),
+    ArgLimitExceeded,
+}
 
 /// Resolve a raw path against `cwd`, expanding `~` and lexically normalising.
 pub fn resolve_path(raw: &str, cwd: &str) -> String {
@@ -90,44 +132,144 @@ pub fn resolve_path(raw: &str, cwd: &str) -> String {
     }
 }
 
-/// Extract and resolve all path-like fields from a hook request's `tool_input`.
-pub fn extract_tool_paths(request: &HookRequest) -> Vec<String> {
-    let mut out = Vec::new();
-    let Some(map) = request.tool_input.as_object() else {
-        return out;
-    };
-    for &key in PATH_INPUT_KEYS {
-        let Some(val) = map.get(key) else {
-            continue;
-        };
-        match val {
-            Value::String(s) if !s.trim().is_empty() => {
-                out.push(resolve_path(s.trim(), &request.cwd));
+/// Extract all target file paths from `apply_patch` text lines (`*** Update File:`,
+/// `*** Add File:`, `*** Delete File:`, `*** Move to:`).
+pub fn extract_apply_patch_paths(request: &HookRequest) -> Vec<String> {
+    if !tool_in_list(&request.tool_name, PATCH_TOOLS) {
+        return Vec::new();
+    }
+    let mut texts: Vec<&str> = Vec::new();
+    match &request.tool_input {
+        Value::String(s) => texts.push(s.as_str()),
+        Value::Object(map) => {
+            for &key in PATCH_TEXT_KEYS {
+                if let Some(Value::String(s)) = map.get(key) {
+                    texts.push(s.as_str());
+                }
             }
-            Value::Array(items) => {
-                for item in items {
-                    if let Value::String(s) = item
-                        && !s.trim().is_empty()
-                    {
-                        out.push(resolve_path(s.trim(), &request.cwd));
+        }
+        _ => {}
+    }
+    let mut out = Vec::new();
+    let prefixes = [
+        "*** Update File:",
+        "*** Add File:",
+        "*** Delete File:",
+        "*** Move to:",
+    ];
+    for text in texts {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            for prefix in prefixes {
+                if let Some(rest) = trimmed.strip_prefix(prefix) {
+                    let target = rest.trim();
+                    if !target.is_empty() {
+                        out.push(resolve_path(target, &request.cwd));
                     }
                 }
             }
-            _ => {}
         }
     }
     out
 }
 
-/// Extract candidate file path arguments from a parsed shell command, resolved against its `cwd`.
-pub fn extract_command_paths(cmd: &ParsedCommand, fallback_cwd: &str) -> Vec<String> {
-    let cwd = cmd.cwd.as_deref().unwrap_or(fallback_cwd);
+/// Extract and resolve all path-like fields from a hook request's `tool_input`.
+pub fn extract_tool_paths(request: &HookRequest) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(map) = request.tool_input.as_object() {
+        for &key in PATH_INPUT_KEYS {
+            let Some(val) = map.get(key) else {
+                continue;
+            };
+            match val {
+                Value::String(s) if !s.trim().is_empty() => {
+                    out.push(resolve_path(s.trim(), &request.cwd));
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        if let Value::String(s) = item
+                            && !s.trim().is_empty()
+                        {
+                            out.push(resolve_path(s.trim(), &request.cwd));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out.extend(extract_apply_patch_paths(request));
+    out
+}
+
+/// Resolve a single shell command argument without falling back to `request.cwd`
+/// when `cmd.cwd` is unknown (`None`), and flagging unresolved shell expansions.
+fn resolve_command_arg(raw: &str, cmd: &ParsedCommand) -> ExtractedPath {
+    let Some(expanded) = parse::expand_path(Some(raw), &cmd.env) else {
+        return ExtractedPath::UnresolvedExpansion(raw.to_string());
+    };
+    if has_unresolved_shell_expansion(&expanded) {
+        return ExtractedPath::UnresolvedExpansion(raw.to_string());
+    }
+    if path::is_abs(&expanded) {
+        return ExtractedPath::Resolved(path::normpath(&expanded));
+    }
+    match cmd.cwd.as_deref() {
+        Some(cwd) if !cwd.is_empty() => {
+            ExtractedPath::Resolved(path::normpath(&path::join(cwd, &expanded)))
+        }
+        Some(_) => ExtractedPath::Resolved(path::normpath(&expanded)),
+        None => ExtractedPath::UnknownCwd(raw.to_string()),
+    }
+}
+
+/// Resolve a shell redirection target without falling back to `request.cwd` when `redir_cwd` is `None`.
+fn resolve_redirect_target(target: &str, redir_cwd: Option<&str>) -> ExtractedPath {
+    if has_unresolved_shell_expansion(target) {
+        return ExtractedPath::UnresolvedExpansion(target.to_string());
+    }
+    let expanded = path::expanduser(target);
+    if path::is_abs(&expanded) {
+        return ExtractedPath::Resolved(path::normpath(&expanded));
+    }
+    match redir_cwd {
+        Some(cwd) if !cwd.is_empty() => {
+            ExtractedPath::Resolved(path::normpath(&path::join(cwd, &expanded)))
+        }
+        Some(_) => ExtractedPath::Resolved(path::normpath(&expanded)),
+        None => ExtractedPath::UnknownCwd(target.to_string()),
+    }
+}
+
+/// Push a checked path into `out` while enforcing per-command count and byte caps.
+fn push_capped(out: &mut Vec<ExtractedPath>, total_bytes: &mut usize, item: ExtractedPath) -> bool {
+    let item_bytes = match &item {
+        ExtractedPath::Resolved(s)
+        | ExtractedPath::UnresolvedExpansion(s)
+        | ExtractedPath::UnknownCwd(s) => s.len(),
+        ExtractedPath::ArgLimitExceeded => 0,
+    };
+    if out.len() >= MAX_COMMAND_PATH_ARGS
+        || total_bytes.saturating_add(item_bytes) > MAX_COMMAND_PATH_BYTES
+    {
+        out.push(ExtractedPath::ArgLimitExceeded);
+        return false;
+    }
+    *total_bytes = total_bytes.saturating_add(item_bytes);
+    out.push(item);
+    true
+}
+
+/// Extract candidate file path arguments from a parsed shell command with fail-closed
+/// expansion, unknown-`cwd`, and resource-cap tracking.
+fn extract_command_paths_checked(cmd: &ParsedCommand) -> Vec<ExtractedPath> {
     let head = cmd
         .seg
         .first()
         .map(|s| path::basename(s))
         .unwrap_or_default();
     let mut out = Vec::new();
+    let mut total_bytes = 0usize;
     let mut after_double_dash = false;
 
     for arg in cmd.seg.iter().skip(1) {
@@ -138,10 +280,9 @@ pub fn extract_command_paths(cmd: &ParsedCommand, fallback_cwd: &str) -> Vec<Str
         if !after_double_dash && arg.starts_with('-') {
             if let Some((_, val)) = arg.split_once('=')
                 && !val.is_empty()
+                && !push_capped(&mut out, &mut total_bytes, resolve_command_arg(val, cmd))
             {
-                let expanded =
-                    parse::expand_path(Some(val), &cmd.env).unwrap_or_else(|| val.to_string());
-                out.push(resolve_path(&expanded, cwd));
+                break;
             }
             continue;
         }
@@ -150,13 +291,46 @@ pub fn extract_command_paths(cmd: &ParsedCommand, fallback_cwd: &str) -> Vec<Str
             && matches!(k, "if" | "of")
             && !val.is_empty()
         {
-            let expanded =
-                parse::expand_path(Some(val), &cmd.env).unwrap_or_else(|| val.to_string());
-            out.push(resolve_path(&expanded, cwd));
+            if !push_capped(&mut out, &mut total_bytes, resolve_command_arg(val, cmd)) {
+                break;
+            }
             continue;
         }
-        let expanded = parse::expand_path(Some(arg), &cmd.env).unwrap_or_else(|| arg.clone());
-        out.push(resolve_path(&expanded, cwd));
+        if !push_capped(&mut out, &mut total_bytes, resolve_command_arg(arg, cmd)) {
+            break;
+        }
+    }
+    out
+}
+
+/// Extract candidate file path arguments from a parsed shell command, resolved against its `cwd`.
+pub fn extract_command_paths(cmd: &ParsedCommand, fallback_cwd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut total_bytes = 0usize;
+    for item in extract_command_paths_checked(cmd) {
+        match item {
+            ExtractedPath::Resolved(p) => {
+                if out.len() >= MAX_COMMAND_PATH_ARGS
+                    || total_bytes.saturating_add(p.len()) > MAX_COMMAND_PATH_BYTES
+                {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(p.len());
+                out.push(p);
+            }
+            ExtractedPath::UnresolvedExpansion(raw) => {
+                let cwd = cmd.cwd.as_deref().unwrap_or(fallback_cwd);
+                let p = resolve_path(&raw, cwd);
+                if out.len() >= MAX_COMMAND_PATH_ARGS
+                    || total_bytes.saturating_add(p.len()) > MAX_COMMAND_PATH_BYTES
+                {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(p.len());
+                out.push(p);
+            }
+            ExtractedPath::UnknownCwd(_) | ExtractedPath::ArgLimitExceeded => {}
+        }
     }
     out
 }
@@ -169,8 +343,11 @@ pub fn extract_all_paths(request: &HookRequest, parsed: Option<&ParseResult>) ->
             out.extend(extract_command_paths(cmd, &request.cwd));
         }
         for redir in &res.redirects {
-            let cwd = redir.cwd.as_deref().unwrap_or(&request.cwd);
-            out.push(resolve_path(&redir.target, cwd));
+            if let Some(cwd) = redir.cwd.as_deref() {
+                out.push(resolve_path(&redir.target, cwd));
+            } else if path::is_abs(&path::expanduser(&redir.target)) {
+                out.push(resolve_path(&redir.target, ""));
+            }
         }
     }
     out
@@ -191,6 +368,132 @@ fn match_any_glob<'a>(
         .find(|g| g.matches(candidate, match_prefix_dir))
 }
 
+fn match_any_ancestor<'a>(target: &str, globs: &'a [CompiledGlob]) -> Option<&'a CompiledGlob> {
+    globs.iter().find(|g| g.is_ancestor_of_protected(target))
+}
+
+/// Synthesise a concrete probe path from a `secret_read` glob pattern so search globs
+/// (e.g. `Grep { glob: ".env*" }` or `Glob { pattern: "**/.env*" }`) can be checked
+/// for overlap against secret patterns.
+fn secret_probe_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => {
+                while chars.peek() == Some(&'*') {
+                    chars.next();
+                }
+                out.push_str("sample");
+            }
+            '?' => out.push('x'),
+            '[' => {
+                // Consume character class and emit a placeholder.
+                let mut closed = false;
+                for ch in chars.by_ref() {
+                    if ch == ']' {
+                        closed = true;
+                        break;
+                    }
+                }
+                if closed {
+                    out.push('x');
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Return `true` if a `Grep`/`Glob` search pattern overlaps any configured `secret_read` pattern.
+fn search_pattern_overlaps_secret<'a>(
+    search_pat: &str,
+    cwd: &str,
+    secret_globs: &'a [CompiledGlob],
+) -> Option<&'a CompiledGlob> {
+    let trimmed = search_pat.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Expand a single top-level brace group `{a,b}` into alternatives and check each.
+    if let (Some(open), Some(close)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && open < close
+    {
+        let prefix = &trimmed[..open];
+        let inner = &trimmed[open + 1..close];
+        let suffix = &trimmed[close + 1..];
+        for alt in inner.split(',') {
+            let expanded = format!("{prefix}{alt}{suffix}");
+            if let Some(hit) = search_pattern_overlaps_secret(&expanded, cwd, secret_globs) {
+                return Some(hit);
+            }
+        }
+        return None;
+    }
+
+    // 1. Direct match against secret globs (literal path or filename like ".env").
+    let resolved = resolve_path(trimmed, cwd);
+    if let Some(pat) = match_any_glob(&resolved, secret_globs, true) {
+        return Some(pat);
+    }
+    if let Some(pat) = match_any_glob(trimmed, secret_globs, true) {
+        return Some(pat);
+    }
+
+    // 2. Glob overlap: if the search pattern itself contains glob metacharacters,
+    // check whether it matches a concrete probe generated from any secret pattern.
+    if crate::config::has_glob_meta(trimmed)
+        && let Ok(search_glob) = CompiledGlob::compile(trimmed)
+    {
+        for secret in secret_globs {
+            let probe = secret_probe_path(&secret.raw);
+            if probe.is_empty() {
+                continue;
+            }
+            if search_glob.matches(&probe, false) {
+                return Some(secret);
+            }
+            if !path::is_abs(&probe) {
+                let rooted = if cwd.is_empty() {
+                    format!("/workspace/{probe}")
+                } else {
+                    resolve_path(&probe, cwd)
+                };
+                if search_glob.matches(&rooted, false) {
+                    return Some(secret);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Extract file-filter glob/pattern parameters from `Grep` and `Glob` tools.
+fn extract_search_glob_params(request: &HookRequest) -> Vec<String> {
+    let Some(map) = request.tool_input.as_object() else {
+        return Vec::new();
+    };
+    let keys: &[&str] = if tool_in_list(&request.tool_name, GLOB_TOOLS) {
+        &["pattern", "glob", "include", "file_pattern"]
+    } else if tool_in_list(&request.tool_name, GREP_TOOLS) {
+        &["glob", "include", "file_pattern"]
+    } else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &key in keys {
+        if let Some(Value::String(s)) = map.get(key)
+            && !s.trim().is_empty()
+        {
+            out.push(s.trim().to_string());
+        }
+    }
+    out
+}
+
 /// Evaluate the built-in `secret_read` guard.
 pub fn check_secret_read(
     cfg: &CompiledSecretRead,
@@ -201,13 +504,33 @@ pub fn check_secret_read(
         return None;
     }
 
-    // 1. File-read / search tools.
-    if tool_in_list(&request.tool_name, READ_TOOLS) {
+    // 1. File-read / search tools (and apply_patch target paths).
+    if tool_in_list(&request.tool_name, READ_TOOLS) || tool_in_list(&request.tool_name, PATCH_TOOLS)
+    {
         for p in extract_tool_paths(request) {
             if let Some(pat) = match_any_glob(&p, &cfg.patterns, true) {
                 let reason = cfg.reason.clone().unwrap_or_else(|| {
                     format!(
                         "reading sensitive file '{p}' is blocked by secret_read (matched '{}')",
+                        pat.raw
+                    )
+                });
+                return Some(GuardHit {
+                    guard: "secret_read",
+                    action: cfg.action,
+                    reason,
+                });
+            }
+        }
+
+        // Check Grep/Glob file-filter parameters (e.g. `Grep { glob: ".env*" }`).
+        for search_pat in extract_search_glob_params(request) {
+            if let Some(pat) =
+                search_pattern_overlaps_secret(&search_pat, &request.cwd, &cfg.patterns)
+            {
+                let reason = cfg.reason.clone().unwrap_or_else(|| {
+                    format!(
+                        "searching sensitive file pattern '{search_pat}' is blocked by secret_read (overlaps '{}')",
                         pat.raw
                     )
                 });
@@ -230,35 +553,65 @@ pub fn check_secret_read(
             if !SECRET_READ_COMMANDS.contains(&head.as_str()) {
                 continue;
             }
-            let cwd = cmd.cwd.as_deref().unwrap_or(&request.cwd);
             let candidates = if head == "dd" {
-                cmd.seg
-                    .iter()
-                    .skip(1)
-                    .filter_map(|a| a.strip_prefix("if="))
-                    .filter(|v| !v.is_empty())
-                    .map(|v| {
-                        let exp =
-                            parse::expand_path(Some(v), &cmd.env).unwrap_or_else(|| v.to_string());
-                        resolve_path(&exp, cwd)
-                    })
-                    .collect()
+                let mut out = Vec::new();
+                let mut total_bytes = 0usize;
+                for arg in cmd.seg.iter().skip(1) {
+                    if let Some(v) = arg.strip_prefix("if=")
+                        && !v.is_empty()
+                        && !push_capped(&mut out, &mut total_bytes, resolve_command_arg(v, cmd))
+                    {
+                        break;
+                    }
+                }
+                out
             } else {
-                extract_command_paths(cmd, &request.cwd)
+                extract_command_paths_checked(cmd)
             };
-            for p in candidates {
-                if let Some(pat) = match_any_glob(&p, &cfg.patterns, true) {
-                    let reason = cfg.reason.clone().unwrap_or_else(|| {
-                        format!(
-                            "reading sensitive file '{p}' via '{head}' is blocked by secret_read (matched '{}')",
-                            pat.raw
-                        )
-                    });
-                    return Some(GuardHit {
-                        guard: "secret_read",
-                        action: cfg.action,
-                        reason,
-                    });
+            for candidate in candidates {
+                match candidate {
+                    ExtractedPath::Resolved(p) => {
+                        if let Some(pat) = match_any_glob(&p, &cfg.patterns, true) {
+                            let reason = cfg.reason.clone().unwrap_or_else(|| {
+                                format!(
+                                    "reading sensitive file '{p}' via '{head}' is blocked by secret_read (matched '{}')",
+                                    pat.raw
+                                )
+                            });
+                            return Some(GuardHit {
+                                guard: "secret_read",
+                                action: cfg.action,
+                                reason,
+                            });
+                        }
+                    }
+                    ExtractedPath::UnresolvedExpansion(raw) => {
+                        return Some(GuardHit {
+                            guard: "secret_read",
+                            action: cfg.action,
+                            reason: format!(
+                                "unresolved shell path expansion '{raw}' in '{head}' is blocked by secret_read"
+                            ),
+                        });
+                    }
+                    ExtractedPath::UnknownCwd(raw) => {
+                        return Some(GuardHit {
+                            guard: "secret_read",
+                            action: cfg.action,
+                            reason: format!(
+                                "cannot resolve relative path '{raw}' in '{head}' with unknown working directory (blocked by secret_read)"
+                            ),
+                        });
+                    }
+                    ExtractedPath::ArgLimitExceeded => {
+                        return Some(GuardHit {
+                            guard: "secret_read",
+                            action: cfg.action,
+                            reason: format!(
+                                "path argument limit exceeded in '{head}' (blocked by secret_read)"
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -267,20 +620,41 @@ pub fn check_secret_read(
             if !matches!(redir.kind, RedirectKind::Input | RedirectKind::ReadWrite) {
                 continue;
             }
-            let cwd = redir.cwd.as_deref().unwrap_or(&request.cwd);
-            let p = resolve_path(&redir.target, cwd);
-            if let Some(pat) = match_any_glob(&p, &cfg.patterns, true) {
-                let reason = cfg.reason.clone().unwrap_or_else(|| {
-                    format!(
-                        "reading sensitive file '{p}' via input redirection is blocked by secret_read (matched '{}')",
-                        pat.raw
-                    )
-                });
-                return Some(GuardHit {
-                    guard: "secret_read",
-                    action: cfg.action,
-                    reason,
-                });
+            match resolve_redirect_target(&redir.target, redir.cwd.as_deref()) {
+                ExtractedPath::Resolved(p) => {
+                    if let Some(pat) = match_any_glob(&p, &cfg.patterns, true) {
+                        let reason = cfg.reason.clone().unwrap_or_else(|| {
+                            format!(
+                                "reading sensitive file '{p}' via input redirection is blocked by secret_read (matched '{}')",
+                                pat.raw
+                            )
+                        });
+                        return Some(GuardHit {
+                            guard: "secret_read",
+                            action: cfg.action,
+                            reason,
+                        });
+                    }
+                }
+                ExtractedPath::UnresolvedExpansion(raw) => {
+                    return Some(GuardHit {
+                        guard: "secret_read",
+                        action: cfg.action,
+                        reason: format!(
+                            "unresolved shell path expansion '{raw}' in input redirection is blocked by secret_read"
+                        ),
+                    });
+                }
+                ExtractedPath::UnknownCwd(raw) => {
+                    return Some(GuardHit {
+                        guard: "secret_read",
+                        action: cfg.action,
+                        reason: format!(
+                            "cannot resolve relative input redirection target '{raw}' with unknown working directory (blocked by secret_read)"
+                        ),
+                    });
+                }
+                ExtractedPath::ArgLimitExceeded => {}
             }
         }
     }
@@ -288,11 +662,12 @@ pub fn check_secret_read(
     None
 }
 
-/// Extract destination paths mutated by `cp` or `rsync`.
-fn extract_copy_destinations(cmd: &ParsedCommand, fallback_cwd: &str) -> Vec<String> {
-    let cwd = cmd.cwd.as_deref().unwrap_or(fallback_cwd);
+/// Extract destination paths mutated by `cp` or `rsync`, with fail-closed expansion
+/// and unknown-`cwd` tracking.
+fn extract_copy_destinations_checked(cmd: &ParsedCommand) -> Vec<ExtractedPath> {
     let mut out = Vec::new();
-    let mut positional = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut positional: Vec<ExtractedPath> = Vec::new();
     let mut i = 1;
     let mut after_double_dash = false;
 
@@ -306,31 +681,33 @@ fn extract_copy_destinations(cmd: &ParsedCommand, fallback_cwd: &str) -> Vec<Str
         if !after_double_dash && arg.starts_with('-') {
             if arg == "-t" || arg == "--target-directory" {
                 if let Some(target) = cmd.seg.get(i + 1) {
-                    let exp = parse::expand_path(Some(target), &cmd.env)
-                        .unwrap_or_else(|| target.clone());
-                    out.push(resolve_path(&exp, cwd));
+                    if !push_capped(&mut out, &mut total_bytes, resolve_command_arg(target, cmd)) {
+                        return out;
+                    }
                     i += 2;
                     continue;
                 }
             } else if let Some(target) = arg.strip_prefix("--target-directory=")
                 && !target.is_empty()
+                && !push_capped(&mut out, &mut total_bytes, resolve_command_arg(target, cmd))
             {
-                let exp = parse::expand_path(Some(target), &cmd.env)
-                    .unwrap_or_else(|| target.to_string());
-                out.push(resolve_path(&exp, cwd));
+                return out;
             }
             i += 1;
             continue;
         }
-        let exp = parse::expand_path(Some(arg), &cmd.env).unwrap_or_else(|| arg.clone());
-        positional.push(resolve_path(&exp, cwd));
+        if positional.len() >= MAX_COMMAND_PATH_ARGS {
+            out.push(ExtractedPath::ArgLimitExceeded);
+            return out;
+        }
+        positional.push(resolve_command_arg(arg, cmd));
         i += 1;
     }
 
     if out.is_empty()
-        && let Some(dest) = positional.last()
+        && let Some(dest) = positional.pop()
     {
-        out.push(dest.clone());
+        out.push(dest);
     }
     out
 }
@@ -358,6 +735,37 @@ fn has_in_place_flag(seg: &[String]) -> bool {
     false
 }
 
+/// Return `true` if the shell command performs a destructive directory/tree operation
+/// (`rm -r/-R/-f/--recursive/--force`, `rmdir`, `mv`, `chmod -R`, `chown -R`, `chgrp -R`).
+fn is_destructive_tree_op(head: &str, seg: &[String]) -> bool {
+    match head {
+        "rmdir" | "mv" => true,
+        "rm" => seg
+            .iter()
+            .skip(1)
+            .take_while(|a| a.as_str() != "--")
+            .any(|arg| {
+                arg == "--recursive"
+                    || arg == "--force"
+                    || (arg.starts_with('-')
+                        && !arg.starts_with("--")
+                        && arg[1..].chars().any(|c| matches!(c, 'r' | 'R' | 'f')))
+            }),
+        "chmod" | "chown" | "chgrp" => {
+            seg.iter()
+                .skip(1)
+                .take_while(|a| a.as_str() != "--")
+                .any(|arg| {
+                    arg == "--recursive"
+                        || (arg.starts_with('-')
+                            && !arg.starts_with("--")
+                            && arg[1..].contains('R'))
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Evaluate the built-in `protected_paths` guard.
 pub fn check_protected_paths(
     cfg: &CompiledProtectedPaths,
@@ -368,7 +776,7 @@ pub fn check_protected_paths(
         return None;
     }
 
-    // 1. Write / edit / delete tools.
+    // 1. Write / edit / delete / patch tools.
     if tool_in_list(&request.tool_name, WRITE_TOOLS) {
         for p in extract_tool_paths(request) {
             if let Some(pat) = match_any_glob(&p, &cfg.paths, true) {
@@ -394,43 +802,88 @@ pub fn check_protected_paths(
                 continue;
             };
             let head = path::basename(raw_head);
-            let cwd = cmd.cwd.as_deref().unwrap_or(&request.cwd);
+            let check_ancestors = is_destructive_tree_op(&head, &cmd.seg);
 
-            let targets: Vec<String> = if MUTATING_ALL_ARGS_COMMANDS.contains(&head.as_str()) {
-                extract_command_paths(cmd, &request.cwd)
+            let targets: Vec<ExtractedPath> = if MUTATING_ALL_ARGS_COMMANDS.contains(&head.as_str())
+            {
+                extract_command_paths_checked(cmd)
             } else if matches!(head.as_str(), "cp" | "rsync") {
-                extract_copy_destinations(cmd, &request.cwd)
+                extract_copy_destinations_checked(cmd)
             } else if head == "dd" {
-                cmd.seg
-                    .iter()
-                    .skip(1)
-                    .filter_map(|a| a.strip_prefix("of="))
-                    .filter(|v| !v.is_empty())
-                    .map(|v| {
-                        let exp =
-                            parse::expand_path(Some(v), &cmd.env).unwrap_or_else(|| v.to_string());
-                        resolve_path(&exp, cwd)
-                    })
-                    .collect()
+                let mut out = Vec::new();
+                let mut total_bytes = 0usize;
+                for arg in cmd.seg.iter().skip(1) {
+                    if let Some(v) = arg.strip_prefix("of=")
+                        && !v.is_empty()
+                        && !push_capped(&mut out, &mut total_bytes, resolve_command_arg(v, cmd))
+                    {
+                        break;
+                    }
+                }
+                out
             } else if matches!(head.as_str(), "sed" | "perl") && has_in_place_flag(&cmd.seg) {
-                extract_command_paths(cmd, &request.cwd)
+                extract_command_paths_checked(cmd)
             } else {
                 continue;
             };
 
-            for p in targets {
-                if let Some(pat) = match_any_glob(&p, &cfg.paths, true) {
-                    let reason = cfg.reason.clone().unwrap_or_else(|| {
-                        format!(
-                            "modifying protected path '{p}' via '{head}' is blocked by protected_paths (matched '{}')",
-                            pat.raw
-                        )
-                    });
-                    return Some(GuardHit {
-                        guard: "protected_paths",
-                        action: cfg.action,
-                        reason,
-                    });
+            for target in targets {
+                match target {
+                    ExtractedPath::Resolved(p) => {
+                        if let Some(pat) = match_any_glob(&p, &cfg.paths, true) {
+                            let reason = cfg.reason.clone().unwrap_or_else(|| {
+                                format!(
+                                    "modifying protected path '{p}' via '{head}' is blocked by protected_paths (matched '{}')",
+                                    pat.raw
+                                )
+                            });
+                            return Some(GuardHit {
+                                guard: "protected_paths",
+                                action: cfg.action,
+                                reason,
+                            });
+                        }
+                        if check_ancestors && let Some(pat) = match_any_ancestor(&p, &cfg.paths) {
+                            let reason = cfg.reason.clone().unwrap_or_else(|| {
+                                format!(
+                                    "destructive operation on ancestor '{p}' via '{head}' affects protected path '{}' (blocked by protected_paths)",
+                                    pat.raw
+                                )
+                            });
+                            return Some(GuardHit {
+                                guard: "protected_paths",
+                                action: cfg.action,
+                                reason,
+                            });
+                        }
+                    }
+                    ExtractedPath::UnresolvedExpansion(raw) => {
+                        return Some(GuardHit {
+                            guard: "protected_paths",
+                            action: cfg.action,
+                            reason: format!(
+                                "unresolved shell path expansion '{raw}' in '{head}' is blocked by protected_paths"
+                            ),
+                        });
+                    }
+                    ExtractedPath::UnknownCwd(raw) => {
+                        return Some(GuardHit {
+                            guard: "protected_paths",
+                            action: cfg.action,
+                            reason: format!(
+                                "cannot resolve relative path '{raw}' in '{head}' with unknown working directory (blocked by protected_paths)"
+                            ),
+                        });
+                    }
+                    ExtractedPath::ArgLimitExceeded => {
+                        return Some(GuardHit {
+                            guard: "protected_paths",
+                            action: cfg.action,
+                            reason: format!(
+                                "path argument limit exceeded in '{head}' (blocked by protected_paths)"
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -439,20 +892,41 @@ pub fn check_protected_paths(
             if !matches!(redir.kind, RedirectKind::Output | RedirectKind::ReadWrite) {
                 continue;
             }
-            let cwd = redir.cwd.as_deref().unwrap_or(&request.cwd);
-            let p = resolve_path(&redir.target, cwd);
-            if let Some(pat) = match_any_glob(&p, &cfg.paths, true) {
-                let reason = cfg.reason.clone().unwrap_or_else(|| {
-                    format!(
-                        "writing to protected path '{p}' via shell redirection is blocked by protected_paths (matched '{}')",
-                        pat.raw
-                    )
-                });
-                return Some(GuardHit {
-                    guard: "protected_paths",
-                    action: cfg.action,
-                    reason,
-                });
+            match resolve_redirect_target(&redir.target, redir.cwd.as_deref()) {
+                ExtractedPath::Resolved(p) => {
+                    if let Some(pat) = match_any_glob(&p, &cfg.paths, true) {
+                        let reason = cfg.reason.clone().unwrap_or_else(|| {
+                            format!(
+                                "writing to protected path '{p}' via shell redirection is blocked by protected_paths (matched '{}')",
+                                pat.raw
+                            )
+                        });
+                        return Some(GuardHit {
+                            guard: "protected_paths",
+                            action: cfg.action,
+                            reason,
+                        });
+                    }
+                }
+                ExtractedPath::UnresolvedExpansion(raw) => {
+                    return Some(GuardHit {
+                        guard: "protected_paths",
+                        action: cfg.action,
+                        reason: format!(
+                            "unresolved shell path expansion '{raw}' in output redirection is blocked by protected_paths"
+                        ),
+                    });
+                }
+                ExtractedPath::UnknownCwd(raw) => {
+                    return Some(GuardHit {
+                        guard: "protected_paths",
+                        action: cfg.action,
+                        reason: format!(
+                            "cannot resolve relative output redirection target '{raw}' with unknown working directory (blocked by protected_paths)"
+                        ),
+                    });
+                }
+                ExtractedPath::ArgLimitExceeded => {}
             }
         }
     }
@@ -460,13 +934,16 @@ pub fn check_protected_paths(
     None
 }
 
-/// Extract all `-m` / `--message` values from a parsed `git commit` command.
-pub fn extract_git_commit_messages(cmd: &ParsedCommand) -> Vec<String> {
-    let Some(raw_head) = cmd.seg.first() else {
-        return Vec::new();
-    };
+/// Structured inspection of a parsed `git commit` command.
+struct GitCommitInspection {
+    messages: Vec<String>,
+    opaque_reason: Option<String>,
+}
+
+fn inspect_git_commit(cmd: &ParsedCommand) -> Option<GitCommitInspection> {
+    let raw_head = cmd.seg.first()?;
     if path::basename(raw_head) != "git" {
-        return Vec::new();
+        return None;
     }
 
     // Advance past global git flags before the subcommand.
@@ -494,11 +971,34 @@ pub fn extract_git_commit_messages(cmd: &ParsedCommand) -> Vec<String> {
     }
 
     if cmd.seg.get(i).map(String::as_str) != Some("commit") {
-        return Vec::new();
+        return None;
     }
     i += 1;
 
     let mut messages = Vec::new();
+    let mut opaque_reason: Option<String> = None;
+
+    let record_value = |val: &str,
+                        messages: &mut Vec<String>,
+                        opaque_reason: &mut Option<String>,
+                        label: &str| {
+        if val.contains('$') || val.contains('`') {
+            match parse::expand_path(Some(val), &cmd.env) {
+                Some(expanded) => {
+                    messages.push(expanded);
+                }
+                None => {
+                    if opaque_reason.is_none() {
+                        *opaque_reason = Some(format!(
+                            "git commit {label} contains unresolved shell expansion and cannot be statically verified by git_commit_trailers"
+                        ));
+                    }
+                }
+            }
+        }
+        messages.push(val.to_string());
+    };
+
     while i < cmd.seg.len() {
         let arg = &cmd.seg[i];
         if arg == "--" {
@@ -506,32 +1006,78 @@ pub fn extract_git_commit_messages(cmd: &ParsedCommand) -> Vec<String> {
         }
         if arg == "-m" || arg == "--message" {
             if let Some(msg) = cmd.seg.get(i + 1) {
-                messages.push(msg.clone());
+                record_value(msg, &mut messages, &mut opaque_reason, "message");
                 i += 2;
                 continue;
             }
         } else if let Some(msg) = arg.strip_prefix("--message=") {
-            messages.push(msg.to_string());
+            record_value(msg, &mut messages, &mut opaque_reason, "message");
+        } else if arg == "--trailer" {
+            if let Some(val) = cmd.seg.get(i + 1) {
+                record_value(val, &mut messages, &mut opaque_reason, "trailer");
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("--trailer=") {
+            record_value(val, &mut messages, &mut opaque_reason, "trailer");
+        } else if arg == "-F" || arg == "--file" {
+            if opaque_reason.is_none() {
+                opaque_reason = Some(
+                    "git commit message comes from external file (-F/--file) and cannot be statically verified by git_commit_trailers".into(),
+                );
+            }
+            i += 2;
+            continue;
+        } else if arg.starts_with("--file=") {
+            if opaque_reason.is_none() {
+                opaque_reason = Some(
+                    "git commit message comes from external file (--file) and cannot be statically verified by git_commit_trailers".into(),
+                );
+            }
         } else if let Some(rest) = arg.strip_prefix('-')
             && !rest.starts_with('-')
             && !rest.is_empty()
-            && let Some(m_pos) = rest.find('m')
-            && rest[..m_pos].chars().all(|c| c.is_ascii_alphabetic())
         {
-            // Short-flag cluster containing `m` (e.g. `-am`, `-sm`, `-mMsg`).
-            let after_m = &rest[m_pos + 1..];
-            if !after_m.is_empty() {
-                messages.push(after_m.to_string());
-            } else if let Some(msg) = cmd.seg.get(i + 1) {
-                messages.push(msg.clone());
-                i += 2;
-                continue;
+            if let Some(f_pos) = rest.find('F')
+                && rest[..f_pos].chars().all(|c| c.is_ascii_alphabetic())
+            {
+                if opaque_reason.is_none() {
+                    opaque_reason = Some(
+                        "git commit message comes from external file (-F) and cannot be statically verified by git_commit_trailers".into(),
+                    );
+                }
+                if rest[f_pos + 1..].is_empty() {
+                    i += 2;
+                    continue;
+                }
+            } else if let Some(m_pos) = rest.find('m')
+                && rest[..m_pos].chars().all(|c| c.is_ascii_alphabetic())
+            {
+                // Short-flag cluster containing `m` (e.g. `-am`, `-sm`, `-mMsg`).
+                let after_m = &rest[m_pos + 1..];
+                if !after_m.is_empty() {
+                    record_value(after_m, &mut messages, &mut opaque_reason, "message");
+                } else if let Some(msg) = cmd.seg.get(i + 1) {
+                    record_value(msg, &mut messages, &mut opaque_reason, "message");
+                    i += 2;
+                    continue;
+                }
             }
         }
         i += 1;
     }
 
-    messages
+    Some(GitCommitInspection {
+        messages,
+        opaque_reason,
+    })
+}
+
+/// Extract all `-m` / `--message` / `--trailer` values from a parsed `git commit` command.
+pub fn extract_git_commit_messages(cmd: &ParsedCommand) -> Vec<String> {
+    inspect_git_commit(cmd)
+        .map(|info| info.messages)
+        .unwrap_or_default()
 }
 
 /// Evaluate the built-in `git_commit_trailers` guard.
@@ -544,9 +1090,12 @@ pub fn check_git_commit_trailers(
         return None;
     }
     let res = parsed?;
+    let mut opaque_hit: Option<GuardHit> = None;
     for cmd in &res.commands {
-        let messages = extract_git_commit_messages(cmd);
-        for msg in &messages {
+        let Some(info) = inspect_git_commit(cmd) else {
+            continue;
+        };
+        for msg in &info.messages {
             for (pat_str, re) in &cfg.forbidden_patterns {
                 // Fail closed if regex matching hits an internal limit.
                 let matched = re.is_match(msg).unwrap_or(true);
@@ -564,6 +1113,15 @@ pub fn check_git_commit_trailers(
                 }
             }
         }
+        if opaque_hit.is_none()
+            && let Some(reason) = info.opaque_reason
+        {
+            opaque_hit = Some(GuardHit {
+                guard: "git_commit_trailers",
+                action: GuardAction::Ask,
+                reason,
+            });
+        }
     }
-    None
+    opaque_hit
 }
