@@ -68,6 +68,25 @@ pub struct ParsedCommand {
 /// Alias for [`ParsedCommand`].
 pub type Item = ParsedCommand;
 
+/// Direction of a parsed shell I/O redirection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedirectKind {
+    /// Input redirection (`<`, `<&` with target word).
+    Input,
+    /// Output redirection (`>`, `>>`, `>|`, `&>`, `&>>`, `>&` with target word).
+    Output,
+    /// Read-write redirection (`<>`).
+    ReadWrite,
+}
+
+/// One parsed file redirection target with its tracked working directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedRedirect {
+    pub kind: RedirectKind,
+    pub target: String,
+    pub cwd: Option<Arc<str>>,
+}
+
 /// Structured result returned by the hardened shell parser.
 ///
 /// Policy evaluators should inspect `unparseable` and fail closed (deny or ask)
@@ -75,6 +94,7 @@ pub type Item = ParsedCommand;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseResult {
     pub commands: Vec<ParsedCommand>,
+    pub redirects: Vec<ParsedRedirect>,
     pub unparseable: bool,
     pub unparseable_reason: Option<String>,
 }
@@ -83,6 +103,7 @@ impl ParseResult {
     fn new() -> Self {
         Self {
             commands: Vec::new(),
+            redirects: Vec::new(),
             unparseable: false,
             unparseable_reason: None,
         }
@@ -271,7 +292,7 @@ enum Op {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RedirectOp {
     /// Standard redirect expecting a following target word (`<`, `>`, `>>`, `>|`, `<>`, `&>`, `&>>`).
-    NeedsWord,
+    NeedsWord(RedirectKind),
     /// Here-string (`<<<`) expecting a following word whose body may feed a shell interpreter.
     HereString,
     /// File-descriptor duplication (`<&`, `>&`) where target was already attached (`2>&1`, `2>&-`).
@@ -427,7 +448,8 @@ impl<'a, 'b> Lexer<'a, 'b> {
                         } else {
                             self.pos += 2;
                         }
-                        self.tokens.push(Token::Redirect(RedirectOp::NeedsWord));
+                        self.tokens
+                            .push(Token::Redirect(RedirectOp::NeedsWord(RedirectKind::Output)));
                     } else {
                         self.pos += 1;
                         self.tokens.push(Token::Op(Op::Amp));
@@ -613,18 +635,34 @@ impl<'a, 'b> Lexer<'a, 'b> {
                     return Ok(());
                 }
             }
-            self.tokens.push(Token::Redirect(RedirectOp::NeedsWord));
+            let kind = if b == b'<' {
+                RedirectKind::Input
+            } else {
+                RedirectKind::Output
+            };
+            self.tokens
+                .push(Token::Redirect(RedirectOp::NeedsWord(kind)));
             self.at_word_start = true;
             return Ok(());
         }
 
         // Standard 2-char redirects (`>>`, `>|`, `<>`) or 1-char (`<`, `>`).
-        if (b == b'>' && matches!(b1, Some(b'>' | b'|'))) || (b == b'<' && b1 == Some(b'>')) {
+        let kind = if b == b'<' && b1 == Some(b'>') {
             self.pos += 2;
+            RedirectKind::ReadWrite
+        } else if b == b'>' && matches!(b1, Some(b'>' | b'|')) {
+            self.pos += 2;
+            RedirectKind::Output
         } else {
             self.pos += 1;
-        }
-        self.tokens.push(Token::Redirect(RedirectOp::NeedsWord));
+            if b == b'<' {
+                RedirectKind::Input
+            } else {
+                RedirectKind::Output
+            }
+        };
+        self.tokens
+            .push(Token::Redirect(RedirectOp::NeedsWord(kind)));
         self.at_word_start = true;
         Ok(())
     }
@@ -1733,6 +1771,15 @@ pub fn parse_commands(
     res
 }
 
+/// Alias for [`parse_commands`] matching the policy engine's shell parsing API.
+pub fn parse_shell_command(
+    script: &str,
+    initial_cwd: Option<&str>,
+    initial_env: Option<Env>,
+) -> ParseResult {
+    parse_commands(script, initial_cwd, initial_env)
+}
+
 /// Parse a shell script and also return the final tracked environment and working directory.
 pub fn parse_commands_with_env(
     script: &str,
@@ -1920,9 +1967,16 @@ fn parse_script_into(
                 }
             }
             Token::Redirect(RedirectOp::SelfContained) => {}
-            Token::Redirect(RedirectOp::NeedsWord) => {
-                // Consume the redirect target word (if present), still inspecting its substitutions.
+            Token::Redirect(RedirectOp::NeedsWord(kind)) => {
+                // Consume the redirect target word (if present), recording it and inspecting its substitutions.
                 if let Some(Token::Word(target)) = tokens.get(i + 1) {
+                    let expanded = expand_path(Some(&target.unquoted), env)
+                        .unwrap_or_else(|| target.unquoted.clone());
+                    result.redirects.push(ParsedRedirect {
+                        kind: *kind,
+                        target: expanded,
+                        cwd: cwd.clone(),
+                    });
                     current
                         .extra_substs
                         .extend(target.substitutions.iter().cloned());

@@ -7,6 +7,7 @@
 use fancy_regex::{Captures, Error, Regex};
 
 /// Compiled regular expression wrapper.
+#[derive(Debug)]
 pub struct Re(pub Regex);
 
 /// Match capture group wrapper.
