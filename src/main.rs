@@ -15,7 +15,14 @@ agent-guard - policy-enforcement hook engine for coding agents
 
 USAGE:
     agent-guard [OPTIONS]
+    agent-guard hookgen <SUBCOMMAND> [OPTIONS]
+    agent-guard install [OPTIONS]
     agent-guard session-end [OPTIONS]
+
+SUBCOMMANDS:
+    hookgen               Generate and check provider hook configurations
+    install               Install or verify provider hook configurations
+    session-end           Session teardown hook handler
 
 OPTIONS:
     --flavour <FLAVOUR>   Output format: claude (default), decision, exit2, exit2ask
@@ -28,13 +35,20 @@ ENVIRONMENT:
     AGENT_GUARD_DISABLE=1 Disable all guard checks and fail open
 ";
 
+enum Subcommand {
+    None,
+    Hookgen,
+    Install,
+    SessionEnd,
+}
+
 struct CliOpts {
     flavour: Flavour,
     hint_only: bool,
     config: Option<PathBuf>,
     show_version: bool,
     show_help: bool,
-    session_end: bool,
+    subcommand: Subcommand,
     rest: Vec<String>,
 }
 
@@ -45,16 +59,24 @@ fn parse_args(args: &[OsString]) -> Result<CliOpts, String> {
         config: None,
         show_version: false,
         show_help: false,
-        session_end: false,
+        subcommand: Subcommand::None,
         rest: Vec::new(),
     };
-    if args.first().and_then(|s| s.to_str()) == Some("session-end") {
-        opts.session_end = true;
-        opts.rest = args[1..]
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        return Ok(opts);
+    if let Some(first) = args.first().and_then(|s| s.to_str()) {
+        let sub = match first {
+            "hookgen" => Some(Subcommand::Hookgen),
+            "install" => Some(Subcommand::Install),
+            "session-end" => Some(Subcommand::SessionEnd),
+            _ => None,
+        };
+        if let Some(sub) = sub {
+            opts.subcommand = sub;
+            opts.rest = args[1..]
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            return Ok(opts);
+        }
     }
     let mut i = 0;
     while i < args.len() {
@@ -131,12 +153,21 @@ fn main() {
         print!("{HELP}");
         process::exit(0);
     }
+    match opts.subcommand {
+        Subcommand::Hookgen => process::exit(agent_guard::hookgen::run_cli(&opts.rest)),
+        Subcommand::Install => process::exit(agent_guard::install::run_cli(&opts.rest)),
+        Subcommand::SessionEnd => {
+            if protocol::is_disabled() {
+                process::exit(0);
+            }
+            let code =
+                std::panic::catch_unwind(|| protocol::run_session_end(&opts.rest)).unwrap_or(0);
+            process::exit(code);
+        }
+        Subcommand::None => {}
+    }
     if protocol::is_disabled() {
         process::exit(0);
-    }
-    if opts.session_end {
-        let code = std::panic::catch_unwind(|| protocol::run_session_end(&opts.rest)).unwrap_or(0);
-        process::exit(code);
     }
 
     if let Some(cfg_path) = opts.config.as_deref()
