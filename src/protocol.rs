@@ -13,6 +13,7 @@ pub const MAX_STDIN_BYTES: usize = 1_048_576;
 
 /// Placeholder configuration root parsed from TOML (rule engine expands this).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GuardConfig {
     #[serde(default)]
     pub version: Option<u32>,
@@ -211,7 +212,8 @@ pub fn normalise_payload(data: &Value) -> (String, Value, String) {
     if let Some(call) = data.get("toolCall").filter(|v| v.is_object()) {
         let mut ti = call
             .get("args")
-            .or_else(|| call.get("arguments"))
+            .filter(|v| !v.is_null())
+            .or_else(|| call.get("arguments").filter(|v| !v.is_null()))
             .and_then(extract_object_map)
             .unwrap_or_default();
         apply_input_aliases(&mut ti);
@@ -502,6 +504,23 @@ mod tests {
             false,
         );
         assert_eq!(command_of(&req2.tool_input).as_deref(), Some("ls -la"));
+
+        // L1: `toolCall.args: null` treated as absent so `toolCall.arguments` fallback works.
+        let req3 = parse_request(
+            json!({
+                "toolCall": {
+                    "name": "Bash",
+                    "args": null,
+                    "arguments": {"command": "rm -rf /tmp/demo"}
+                }
+            }),
+            false,
+        );
+        assert_eq!(req3.tool_name, "Bash");
+        assert_eq!(
+            command_of(&req3.tool_input).as_deref(),
+            Some("rm -rf /tmp/demo")
+        );
     }
 
     #[test]
@@ -548,5 +567,7 @@ mod tests {
         assert!(load_config(Path::new("/nonexistent/agent-guard-test.toml")).is_err());
         let parsed: GuardConfig = toml::from_str("version = 1\n").unwrap();
         assert_eq!(parsed, GuardConfig { version: Some(1) });
+        // Unknown fields must be rejected (`#[serde(deny_unknown_fields)]`).
+        assert!(toml::from_str::<GuardConfig>("version = 1\nunknown_key = true\n").is_err());
     }
 }

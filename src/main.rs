@@ -89,7 +89,9 @@ fn parse_args(args: &[OsString]) -> Result<CliOpts, String> {
             other if other.starts_with('-') => {
                 return Err(format!("unknown option: {other}"));
             }
-            other => opts.rest.push(other.to_string()),
+            other => {
+                return Err(format!("unexpected positional argument: {other}"));
+            }
         }
         i += 1;
     }

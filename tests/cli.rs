@@ -106,4 +106,25 @@ fn test_fail_closed_cli_and_config_errors() {
     let (code, _, err) = run_with_stdin(&["--flavour", "claude"], &huge, &[]);
     assert_ne!(code, 0);
     assert!(err.contains("exceeds maximum size"), "stderr: {err}");
+
+    // Strict CLI: unexpected extra positional argument exits non-zero.
+    let (code, _, err) = run_with_stdin(&["extra-positional"], "{}", &[]);
+    assert_ne!(code, 0);
+    assert!(
+        err.contains("unexpected positional argument"),
+        "stderr: {err}"
+    );
+
+    // Strict config: unknown field in TOML config exits non-zero.
+    let tmp_unknown =
+        std::env::temp_dir().join(format!("agent_guard_unknown_{}.toml", std::process::id()));
+    std::fs::write(&tmp_unknown, "version = 1\nunknown_field = true\n").unwrap();
+    let (code, _, err) = run_with_stdin(
+        &["--config", tmp_unknown.to_str().unwrap()],
+        r#"{"tool_name":"Bash"}"#,
+        &[],
+    );
+    let _ = std::fs::remove_file(&tmp_unknown);
+    assert_ne!(code, 0);
+    assert!(err.contains("invalid TOML"), "stderr: {err}");
 }
