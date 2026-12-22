@@ -266,8 +266,6 @@ enum Op {
     Amp,
     LParen,
     RParen,
-    LBrace,
-    RBrace,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,7 +296,7 @@ enum Token {
     Op(Op),
     Redirect(RedirectOp),
     ProcSubst(String),
-    ArithCmd { substitutions: Vec<String> },
+    ArithCmd,
     Newline,
 }
 
@@ -440,11 +438,9 @@ impl<'a, 'b> Lexer<'a, 'b> {
                     self.budget.step_err()?;
                     if self.peek_at(1) == Some(b'(') {
                         // Only contiguous `((` can be an arithmetic command; verify it closes with `))`.
-                        if let Some((end_pos, subs)) = self.try_scan_arith_command(self.pos + 2)? {
+                        if let Some(end_pos) = self.try_scan_arith_command(self.pos + 2)? {
                             self.pos = end_pos;
-                            self.tokens.push(Token::ArithCmd {
-                                substitutions: subs,
-                            });
+                            self.tokens.push(Token::ArithCmd);
                             self.at_word_start = true;
                         } else {
                             // Nested subshells `((cmd); ...)`: emit single `(`.
@@ -484,16 +480,8 @@ impl<'a, 'b> Lexer<'a, 'b> {
                         self.lex_redirect()?;
                     } else {
                         let word = self.lex_word()?;
-                        if !word.quoted && word.substitutions.is_empty() && word.raw == "{" {
-                            self.tokens.push(Token::Op(Op::LBrace));
-                            self.at_word_start = true;
-                        } else if !word.quoted && word.substitutions.is_empty() && word.raw == "}" {
-                            self.tokens.push(Token::Op(Op::RBrace));
-                            self.at_word_start = true;
-                        } else {
-                            self.tokens.push(Token::Word(word));
-                            self.at_word_start = false;
-                        }
+                        self.tokens.push(Token::Word(word));
+                        self.at_word_start = false;
                     }
                 }
             }
@@ -685,16 +673,12 @@ impl<'a, 'b> Lexer<'a, 'b> {
     }
 
     /// Try to scan an arithmetic command `(( ... ))` starting right after `((`.
-    /// Returns `Ok(Some((end_pos, substitutions)))` if it closes with `))`,
+    /// Returns `Ok(Some(end_pos))` if it closes with `))`,
     /// `Ok(None)` if it is actually nested subshells `((cmd); ...)`,
-    /// or `Err(...)` on unclosed syntax / depth overflow.
-    fn try_scan_arith_command(
-        &mut self,
-        start: usize,
-    ) -> Result<Option<(usize, Vec<String>)>, String> {
+    /// or `Err(...)` on quotes/substitutions/unclosed syntax/depth overflow.
+    fn try_scan_arith_command(&mut self, start: usize) -> Result<Option<usize>, String> {
         let mut p = start;
         let mut paren_depth: usize = 0;
-        let mut subs = Vec::new();
         while p < self.bytes.len() {
             self.budget.step_err()?;
             match self.bytes[p] {
@@ -702,71 +686,28 @@ impl<'a, 'b> Lexer<'a, 'b> {
                     return Err("unquoted carriage return in arithmetic command".into());
                 }
                 b'\\' => {
+                    if p + 1 >= self.bytes.len() {
+                        return Err("trailing backslash in arithmetic command".into());
+                    }
                     p += 2;
                 }
-                b'\'' => {
-                    p += 1;
-                    while p < self.bytes.len() && self.bytes[p] != b'\'' {
-                        p += 1;
-                    }
-                    if p >= self.bytes.len() {
-                        return Err("unclosed single quote in arithmetic command".into());
-                    }
-                    p += 1;
-                }
-                b'"' => {
-                    p += 1;
-                    while p < self.bytes.len() && self.bytes[p] != b'"' {
-                        if self.bytes[p] == b'\\' {
-                            p += 2;
-                        } else if self.bytes[p] == b'$' && self.bytes.get(p + 1) == Some(&b'(') {
-                            let (next_p, body) = scan_dollar_paren_slice(
-                                self.src,
-                                p,
-                                self.base_depth + 1,
-                                self.budget,
-                            )?;
-                            if let Some(s) = body {
-                                subs.push(s);
-                            }
-                            p = next_p;
-                        } else if self.bytes[p] == b'`' {
-                            let (next_p, body) = scan_backtick_slice(
-                                self.src,
-                                p + 1,
-                                true,
-                                self.base_depth + 1,
-                                self.budget,
-                            )?;
-                            subs.push(body);
-                            p = next_p;
-                        } else {
-                            p += 1;
-                        }
-                    }
-                    if p >= self.bytes.len() {
-                        return Err("unclosed double quote in arithmetic command".into());
-                    }
-                    p += 1;
+                b'\'' | b'"' => {
+                    return Err("quote inside arithmetic command".into());
                 }
                 b'$' if self.bytes.get(p + 1) == Some(&b'(') => {
-                    let (next_p, body) =
-                        scan_dollar_paren_slice(self.src, p, self.base_depth + 1, self.budget)?;
-                    if let Some(s) = body {
-                        subs.push(s);
-                    }
-                    p = next_p;
+                    return Err("command substitution inside arithmetic command".into());
                 }
-                b'`' => {
-                    let (next_p, body) = scan_backtick_slice(
+                b'$' if self.bytes.get(p + 1) == Some(&b'{') => {
+                    p = scan_param_expand_slice(
                         self.src,
-                        p + 1,
+                        p + 2,
                         false,
                         self.base_depth + 1,
                         self.budget,
                     )?;
-                    subs.push(body);
-                    p = next_p;
+                }
+                b'`' => {
+                    return Err("backtick substitution inside arithmetic command".into());
                 }
                 b'(' => {
                     paren_depth += 1;
@@ -775,7 +716,7 @@ impl<'a, 'b> Lexer<'a, 'b> {
                 b')' => {
                     if paren_depth == 0 {
                         if self.bytes.get(p + 1) == Some(&b')') {
-                            return Ok(Some((p + 2, subs)));
+                            return Ok(Some(p + 2));
                         }
                         // Closed inner `(` with a single `)` -> nested subshells, not `((...))`.
                         return Ok(None);
@@ -855,7 +796,7 @@ impl<'a, 'b> Lexer<'a, 'b> {
                             }
                             unquoted.push(esc);
                         } else if db == b'$' && self.peek_at(1) == Some(b'(') {
-                            let (next_p, body, extra_subs) = scan_dollar_paren_full(
+                            let (next_p, body) = scan_dollar_paren_full(
                                 self.src,
                                 self.pos,
                                 self.base_depth + 1,
@@ -865,11 +806,10 @@ impl<'a, 'b> Lexer<'a, 'b> {
                             if let Some(s) = body {
                                 substitutions.push(s);
                             }
-                            substitutions.extend(extra_subs);
                             self.pos = next_p;
                         } else if db == b'$' && self.peek_at(1) == Some(b'{') {
                             has_dynamic_var = true;
-                            let (next_p, extra_subs) = scan_param_expand_slice(
+                            let next_p = scan_param_expand_slice(
                                 self.src,
                                 self.pos + 2,
                                 true,
@@ -877,7 +817,6 @@ impl<'a, 'b> Lexer<'a, 'b> {
                                 self.budget,
                             )?;
                             unquoted.push_str(&self.src[self.pos..next_p]);
-                            substitutions.extend(extra_subs);
                             self.pos = next_p;
                         } else if db == b'`' {
                             let (next_p, body) = scan_backtick_slice(
@@ -1016,7 +955,7 @@ impl<'a, 'b> Lexer<'a, 'b> {
                     self.pos += 1;
                 }
                 b'$' if self.peek_at(1) == Some(b'(') => {
-                    let (next_p, body, extra_subs) = scan_dollar_paren_full(
+                    let (next_p, body) = scan_dollar_paren_full(
                         self.src,
                         self.pos,
                         self.base_depth + 1,
@@ -1026,12 +965,11 @@ impl<'a, 'b> Lexer<'a, 'b> {
                     if let Some(s) = body {
                         substitutions.push(s);
                     }
-                    substitutions.extend(extra_subs);
                     self.pos = next_p;
                 }
                 b'$' if self.peek_at(1) == Some(b'{') => {
                     has_dynamic_var = true;
-                    let (next_p, extra_subs) = scan_param_expand_slice(
+                    let next_p = scan_param_expand_slice(
                         self.src,
                         self.pos + 2,
                         false,
@@ -1039,7 +977,6 @@ impl<'a, 'b> Lexer<'a, 'b> {
                         self.budget,
                     )?;
                     unquoted.push_str(&self.src[self.pos..next_p]);
-                    substitutions.extend(extra_subs);
                     self.pos = next_p;
                 }
                 b'`' => {
@@ -1147,13 +1084,13 @@ fn is_shell_var_start(next: Option<u8>) -> bool {
 }
 
 /// Scan `$(...)` or `$((...))` starting at `$`.
-/// Returns `(next_pos, Option<cmd_subst_body>, extra_substs_from_arith)`.
+/// Returns `(next_pos, Option<cmd_subst_body>)`.
 fn scan_dollar_paren_full(
     src: &str,
     dollar_pos: usize,
     depth: usize,
     budget: &mut ParseBudget,
-) -> Result<(usize, Option<String>, Vec<String>), String> {
+) -> Result<(usize, Option<String>), String> {
     budget.step_err()?;
     if depth > MAX_PARSE_DEPTH {
         return Err("maximum parse depth exceeded".into());
@@ -1161,32 +1098,23 @@ fn scan_dollar_paren_full(
     let bytes = src.as_bytes();
     if bytes.get(dollar_pos + 2) == Some(&b'(') {
         // Arithmetic expansion `$(( ... ))` (note: `<<` inside is bitshift, not heredoc!).
-        let (end_pos, subs) = scan_arith_expand(src, dollar_pos + 3, depth, budget)?;
-        Ok((end_pos, None, subs))
+        let end_pos = scan_arith_expand(src, dollar_pos + 3, depth, budget)?;
+        Ok((end_pos, None))
     } else {
         // Command substitution `$( ... )`.
         let (end_pos, body) = scan_cmd_subst_body(src, dollar_pos + 2, depth, budget)?;
-        Ok((end_pos, Some(body), Vec::new()))
+        Ok((end_pos, Some(body)))
     }
 }
 
-fn scan_dollar_paren_slice(
-    src: &str,
-    dollar_pos: usize,
-    depth: usize,
-    budget: &mut ParseBudget,
-) -> Result<(usize, Option<String>), String> {
-    let (next_p, body, mut extra) = scan_dollar_paren_full(src, dollar_pos, depth, budget)?;
-    Ok((next_p, body.or_else(|| extra.pop())))
-}
-
 /// Scan `$(( ... ))` starting right after `$((`.
+/// Fails closed on any quote (`'`/`"`) or substitution (`$(` / `` ` ``) inside arithmetic.
 fn scan_arith_expand(
     src: &str,
     start: usize,
     depth: usize,
     budget: &mut ParseBudget,
-) -> Result<(usize, Vec<String>), String> {
+) -> Result<usize, String> {
     budget.step_err()?;
     if depth > MAX_PARSE_DEPTH {
         return Err("maximum parse depth exceeded".into());
@@ -1194,7 +1122,6 @@ fn scan_arith_expand(
     let bytes = src.as_bytes();
     let mut p = start;
     let mut paren_depth: usize = 0;
-    let mut subs = Vec::new();
     while p < bytes.len() {
         budget.step_err()?;
         match bytes[p] {
@@ -1202,57 +1129,22 @@ fn scan_arith_expand(
                 return Err("unquoted carriage return in arithmetic expansion".into());
             }
             b'\\' => {
+                if p + 1 >= bytes.len() {
+                    return Err("trailing backslash in arithmetic expansion".into());
+                }
                 p += 2;
             }
-            b'\'' => {
-                p += 1;
-                while p < bytes.len() && bytes[p] != b'\'' {
-                    p += 1;
-                }
-                if p >= bytes.len() {
-                    return Err("unclosed single quote in arithmetic expansion".into());
-                }
-                p += 1;
-            }
-            b'"' => {
-                p += 1;
-                while p < bytes.len() && bytes[p] != b'"' {
-                    if bytes[p] == b'\\' {
-                        p += 2;
-                    } else if bytes[p] == b'$' && bytes.get(p + 1) == Some(&b'(') {
-                        let (next_p, body, extra) =
-                            scan_dollar_paren_full(src, p, depth + 1, budget)?;
-                        if let Some(s) = body {
-                            subs.push(s);
-                        }
-                        subs.extend(extra);
-                        p = next_p;
-                    } else if bytes[p] == b'`' {
-                        let (next_p, body) =
-                            scan_backtick_slice(src, p + 1, true, depth + 1, budget)?;
-                        subs.push(body);
-                        p = next_p;
-                    } else {
-                        p += 1;
-                    }
-                }
-                if p >= bytes.len() {
-                    return Err("unclosed double quote in arithmetic expansion".into());
-                }
-                p += 1;
+            b'\'' | b'"' => {
+                return Err("quote inside arithmetic expansion".into());
             }
             b'$' if bytes.get(p + 1) == Some(&b'(') => {
-                let (next_p, body, extra) = scan_dollar_paren_full(src, p, depth + 1, budget)?;
-                if let Some(s) = body {
-                    subs.push(s);
-                }
-                subs.extend(extra);
-                p = next_p;
+                return Err("command substitution inside arithmetic expansion".into());
+            }
+            b'$' if bytes.get(p + 1) == Some(&b'{') => {
+                p = scan_param_expand_slice(src, p + 2, false, depth + 1, budget)?;
             }
             b'`' => {
-                let (next_p, body) = scan_backtick_slice(src, p + 1, false, depth + 1, budget)?;
-                subs.push(body);
-                p = next_p;
+                return Err("backtick substitution inside arithmetic expansion".into());
             }
             b'(' => {
                 paren_depth += 1;
@@ -1261,7 +1153,7 @@ fn scan_arith_expand(
             b')' => {
                 if paren_depth == 0 {
                     if bytes.get(p + 1) == Some(&b')') {
-                        return Ok((p + 2, subs));
+                        return Ok(p + 2);
                     }
                     // Fallback: `$((cmd); ...)` -> single `)` does not close `$((`.
                     return Err("malformed arithmetic expansion".into());
@@ -1300,14 +1192,41 @@ fn scan_cmd_subst_body(
                 return Err("unquoted carriage return in command substitution".into());
             }
             b'\\' => {
-                p += 2;
-                at_word_start = false;
+                if p + 1 >= bytes.len() {
+                    return Err("trailing backslash inside command substitution".into());
+                }
+                if bytes[p + 1] == b'\n' {
+                    // Line continuation `\<LF>` does not break word-start state; fail closed if followed by `#`.
+                    p += 2;
+                    if bytes.get(p) == Some(&b'#') {
+                        return Err(
+                            "line continuation before comment inside command substitution".into(),
+                        );
+                    }
+                } else {
+                    p += 2;
+                    at_word_start = false;
+                }
             }
             b'#' if at_word_start => {
                 while p < bytes.len() && bytes[p] != b'\n' {
+                    if bytes[p] == b')' {
+                        return Err("comment containing ')' inside command substitution".into());
+                    }
                     p += 1;
                 }
                 at_word_start = true;
+            }
+            b'c' if at_word_start
+                && bytes[p..].starts_with(b"case")
+                && matches!(
+                    bytes.get(p + 4),
+                    None | Some(
+                        b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>'
+                    )
+                ) =>
+            {
+                return Err("case statement inside command substitution".into());
             }
             b'\'' => {
                 p += 1;
@@ -1326,11 +1245,10 @@ fn scan_cmd_subst_body(
                     if bytes[p] == b'\\' {
                         p += 2;
                     } else if bytes[p] == b'$' && bytes.get(p + 1) == Some(&b'(') {
-                        let (next_p, _, _) = scan_dollar_paren_full(src, p, depth + 1, budget)?;
+                        let (next_p, _) = scan_dollar_paren_full(src, p, depth + 1, budget)?;
                         p = next_p;
                     } else if bytes[p] == b'$' && bytes.get(p + 1) == Some(&b'{') {
-                        let (next_p, _) =
-                            scan_param_expand_slice(src, p + 2, true, depth + 1, budget)?;
+                        let next_p = scan_param_expand_slice(src, p + 2, true, depth + 1, budget)?;
                         p = next_p;
                     } else if bytes[p] == b'`' {
                         let (next_p, _) = scan_backtick_slice(src, p + 1, true, depth + 1, budget)?;
@@ -1346,12 +1264,12 @@ fn scan_cmd_subst_body(
                 at_word_start = false;
             }
             b'$' if bytes.get(p + 1) == Some(&b'(') => {
-                let (next_p, _, _) = scan_dollar_paren_full(src, p, depth + 1, budget)?;
+                let (next_p, _) = scan_dollar_paren_full(src, p, depth + 1, budget)?;
                 p = next_p;
                 at_word_start = false;
             }
             b'$' if bytes.get(p + 1) == Some(&b'{') => {
-                let (next_p, _) = scan_param_expand_slice(src, p + 2, false, depth + 1, budget)?;
+                let next_p = scan_param_expand_slice(src, p + 2, false, depth + 1, budget)?;
                 p = next_p;
                 at_word_start = false;
             }
@@ -1363,6 +1281,14 @@ fn scan_cmd_subst_body(
             b'<' | b'>' if bytes.get(p + 1) == Some(&b'(') => {
                 paren_is_proc_subst.push(true);
                 p += 2;
+                at_word_start = true;
+            }
+            b'<' | b'>' => {
+                if bytes.get(p + 1) == Some(&b'&') && bytes.get(p + 2) == Some(&b'-') {
+                    p += 3;
+                } else {
+                    p += 1;
+                }
                 at_word_start = true;
             }
             b'(' => {
@@ -1392,101 +1318,42 @@ fn scan_cmd_subst_body(
 }
 
 /// Scan `${ ... }` starting right after `${`.
-/// When `in_dquote` is `true`, single quotes `'` are literal and never start single-quoted mode.
+/// Allows only simple parameter expansion forms (no quotes, backslashes, nested `{`, `$(`, or `` ` ``).
 fn scan_param_expand_slice(
     src: &str,
     start: usize,
     in_dquote: bool,
     depth: usize,
     budget: &mut ParseBudget,
-) -> Result<(usize, Vec<String>), String> {
+) -> Result<usize, String> {
     budget.step_err()?;
     if depth > MAX_PARSE_DEPTH {
         return Err("maximum parse depth exceeded".into());
     }
     let bytes = src.as_bytes();
     let mut p = start;
-    let mut brace_depth: usize = 1;
-    let mut subs = Vec::new();
     while p < bytes.len() {
         match bytes[p] {
             b'\r' if !in_dquote => {
                 return Err("unquoted carriage return in parameter expansion".into());
             }
             b'\\' => {
-                p += 2;
+                return Err("backslash escape inside '${...}' parameter expansion".into());
             }
-            b'\'' if !in_dquote => {
-                p += 1;
-                while p < bytes.len() && bytes[p] != b'\'' {
-                    p += 1;
-                }
-                if p >= bytes.len() {
-                    return Err("unclosed single quote inside parameter expansion".into());
-                }
-                p += 1;
-            }
-            b'"' => {
-                p += 1;
-                while p < bytes.len() && bytes[p] != b'"' {
-                    if bytes[p] == b'\\' {
-                        p += 2;
-                    } else if bytes[p] == b'$' && bytes.get(p + 1) == Some(&b'(') {
-                        let (next_p, body, extra) =
-                            scan_dollar_paren_full(src, p, depth + 1, budget)?;
-                        if let Some(s) = body {
-                            subs.push(s);
-                        }
-                        subs.extend(extra);
-                        p = next_p;
-                    } else if bytes[p] == b'$' && bytes.get(p + 1) == Some(&b'{') {
-                        let (next_p, extra) =
-                            scan_param_expand_slice(src, p + 2, true, depth + 1, budget)?;
-                        subs.extend(extra);
-                        p = next_p;
-                    } else if bytes[p] == b'`' {
-                        let (next_p, body) =
-                            scan_backtick_slice(src, p + 1, true, depth + 1, budget)?;
-                        subs.push(body);
-                        p = next_p;
-                    } else {
-                        p += 1;
-                    }
-                }
-                if p >= bytes.len() {
-                    return Err("unclosed double quote inside parameter expansion".into());
-                }
-                p += 1;
-            }
-            b'$' if bytes.get(p + 1) == Some(&b'(') => {
-                let (next_p, body, extra) = scan_dollar_paren_full(src, p, depth + 1, budget)?;
-                if let Some(s) = body {
-                    subs.push(s);
-                }
-                subs.extend(extra);
-                p = next_p;
-            }
-            b'$' if bytes.get(p + 1) == Some(&b'{') => {
-                let (next_p, extra) =
-                    scan_param_expand_slice(src, p + 2, in_dquote, depth + 1, budget)?;
-                subs.extend(extra);
-                p = next_p;
-            }
-            b'`' => {
-                let (next_p, body) = scan_backtick_slice(src, p + 1, false, depth + 1, budget)?;
-                subs.push(body);
-                p = next_p;
+            b'\'' | b'"' => {
+                return Err("quote inside '${...}' parameter expansion".into());
             }
             b'{' => {
-                brace_depth += 1;
-                p += 1;
+                return Err("nested '{' inside '${...}' parameter expansion".into());
+            }
+            b'$' if bytes.get(p + 1) == Some(&b'(') => {
+                return Err("command substitution inside '${...}' parameter expansion".into());
+            }
+            b'`' => {
+                return Err("backtick substitution inside '${...}' parameter expansion".into());
             }
             b'}' => {
-                brace_depth -= 1;
-                if brace_depth == 0 {
-                    return Ok((p + 1, subs));
-                }
-                p += 1;
+                return Ok(p + 1);
             }
             _ => {
                 p += 1;
@@ -1556,18 +1423,14 @@ fn extract_heredoc_substitutions(
                 p += 2;
             }
             b'$' if bytes.get(p + 1) == Some(&b'(') => {
-                let (next_p, cmd, extra) = scan_dollar_paren_full(body, p, depth + 1, budget)?;
+                let (next_p, cmd) = scan_dollar_paren_full(body, p, depth + 1, budget)?;
                 if let Some(s) = cmd {
                     subs.push(s);
                 }
-                subs.extend(extra);
                 p = next_p;
             }
             b'$' if bytes.get(p + 1) == Some(&b'{') => {
-                let (next_p, extra) =
-                    scan_param_expand_slice(body, p + 2, true, depth + 1, budget)?;
-                subs.extend(extra);
-                p = next_p;
+                p = scan_param_expand_slice(body, p + 2, true, depth + 1, budget)?;
             }
             b'`' => {
                 let (next_p, cmd) = scan_backtick_slice(body, p + 1, false, depth + 1, budget)?;
@@ -1936,7 +1799,37 @@ fn parse_script_into(
         }
         match &tokens[i] {
             Token::Word(w) => {
-                current.words.push(w.clone());
+                let is_brace_word =
+                    !w.quoted && w.substitutions.is_empty() && matches!(w.raw.as_str(), "{" | "}");
+                let at_cmd_start = current.words.iter().all(|prev| {
+                    !prev.quoted
+                        && !prev.has_brace_expansion
+                        && SHELL_KEYWORDS.contains(&prev.unquoted.as_str())
+                });
+                if is_brace_word && at_cmd_start {
+                    // `{` and `}` are shell grouping tokens only in command position.
+                    current.words.clear();
+                    if !current.is_empty() {
+                        flush_pipeline(
+                            &mut pipeline_cmds,
+                            &mut current,
+                            &mut in_pipeline,
+                            false,
+                            &heredocs,
+                            cwd,
+                            env,
+                            dir_stack,
+                            depth,
+                            result,
+                            budget,
+                        );
+                        if result.unparseable {
+                            return;
+                        }
+                    }
+                } else {
+                    current.words.push(w.clone());
+                }
             }
             Token::Redirect(RedirectOp::SelfContained) => {}
             Token::Redirect(RedirectOp::NeedsWord) => {
@@ -1963,9 +1856,7 @@ fn parse_script_into(
             Token::ProcSubst(body) => {
                 current.proc_substs.push(body.clone());
             }
-            Token::ArithCmd { substitutions } => {
-                current.extra_substs.extend(substitutions.iter().cloned());
-            }
+            Token::ArithCmd => {}
             Token::Op(Op::Pipe | Op::PipeAmp) => {
                 if !current.is_empty() {
                     pipeline_cmds.push(current);
@@ -2041,10 +1932,7 @@ fn parse_script_into(
                     return;
                 }
             }
-            Token::Op(
-                Op::Semi | Op::DoubleSemi | Op::AndIf | Op::OrIf | Op::LBrace | Op::RBrace,
-            )
-            | Token::Newline => {
+            Token::Op(Op::Semi | Op::DoubleSemi | Op::AndIf | Op::OrIf) | Token::Newline => {
                 flush_pipeline(
                     &mut pipeline_cmds,
                     &mut current,
@@ -2819,7 +2707,7 @@ fn unwrap_wrappers(
                     if opt == "--" {
                         break;
                     }
-                    if !parse_sudo_doas_opt(&opt, is_doas, seg, result) {
+                    if !parse_sudo_doas_opt(&opt, is_doas, seg, cmd_cwd, cmd_env, result) {
                         return false;
                     }
                 }
@@ -2844,17 +2732,8 @@ fn unwrap_wrappers(
                             return false;
                         };
                         if let Some(rest) = first.strip_prefix("--split-string=") {
-                            match shlex::split(rest) {
-                                Ok(parts) => {
-                                    let mut new_seg: Vec<(String, bool)> =
-                                        parts.into_iter().map(|s| (s, false)).collect();
-                                    new_seg.append(seg);
-                                    *seg = new_seg;
-                                }
-                                Err(_) => {
-                                    result.mark_unparseable("invalid env --split-string argument");
-                                    return false;
-                                }
+                            if !split_env_s_arg(rest, seg, result) {
+                                return false;
                             }
                             continue;
                         }
@@ -2863,17 +2742,8 @@ fn unwrap_wrappers(
                                 result.mark_unparseable("missing env --split-string argument");
                                 return false;
                             };
-                            match shlex::split(&val) {
-                                Ok(parts) => {
-                                    let mut new_seg: Vec<(String, bool)> =
-                                        parts.into_iter().map(|s| (s, false)).collect();
-                                    new_seg.append(seg);
-                                    *seg = new_seg;
-                                }
-                                Err(_) => {
-                                    result.mark_unparseable("invalid env --split-string argument");
-                                    return false;
-                                }
+                            if !split_env_s_arg(&val, seg, result) {
+                                return false;
                             }
                             continue;
                         }
@@ -2962,17 +2832,8 @@ fn unwrap_wrappers(
                                             result.mark_unparseable("missing env -S argument");
                                             return false;
                                         };
-                                        match shlex::split(&val) {
-                                            Ok(parts) => {
-                                                let mut new_seg: Vec<(String, bool)> =
-                                                    parts.into_iter().map(|s| (s, false)).collect();
-                                                new_seg.append(seg);
-                                                *seg = new_seg;
-                                            }
-                                            Err(_) => {
-                                                result.mark_unparseable("invalid env -S argument");
-                                                return false;
-                                            }
+                                        if !split_env_s_arg(&val, seg, result) {
+                                            return false;
                                         }
                                         break;
                                     }
@@ -3517,6 +3378,25 @@ fn unwrap_wrappers(
     true
 }
 
+fn split_env_s_arg(val: &str, seg: &mut Vec<(String, bool)>, result: &mut ParseResult) -> bool {
+    if val.contains('\\') {
+        result.mark_unparseable("backslash escape in env -S/--split-string argument");
+        return false;
+    }
+    match shlex::split(val) {
+        Ok(parts) => {
+            let mut new_seg: Vec<(String, bool)> = parts.into_iter().map(|s| (s, false)).collect();
+            new_seg.append(seg);
+            *seg = new_seg;
+            true
+        }
+        Err(_) => {
+            result.mark_unparseable("invalid env -S/--split-string argument");
+            false
+        }
+    }
+}
+
 fn apply_chdir(dir: &str, cmd_cwd: &mut Option<Arc<str>>, cmd_env: &Env, result: &mut ParseResult) {
     set_cwd_from_target(dir, cmd_cwd, cmd_env, result);
 }
@@ -3527,6 +3407,8 @@ fn parse_sudo_doas_opt(
     opt: &str,
     is_doas: bool,
     seg: &mut Vec<(String, bool)>,
+    cmd_cwd: &mut Option<Arc<str>>,
+    cmd_env: &Env,
     result: &mut ParseResult,
 ) -> bool {
     if let Some(long) = opt.strip_prefix("--") {
@@ -3534,13 +3416,16 @@ fn parse_sudo_doas_opt(
             result.mark_unparseable(format!("unknown doas option '{opt}'"));
             return false;
         }
-        if let Some((name, _)) = long.split_once('=') {
+        if let Some((name, val)) = long.split_once('=') {
+            if name == "chdir" {
+                apply_chdir(val, cmd_cwd, cmd_env, result);
+                return !result.unparseable;
+            }
             if matches!(
                 name,
                 "user"
                     | "group"
                     | "close-from"
-                    | "chdir"
                     | "host"
                     | "prompt"
                     | "chroot"
@@ -3555,12 +3440,19 @@ fn parse_sudo_doas_opt(
             result.mark_unparseable(format!("unknown sudo option '{opt}'"));
             return false;
         }
+        if long == "chdir" {
+            let Some(dir) = take_wrapper_arg(seg, result) else {
+                result.mark_unparseable("missing argument for sudo '--chdir'");
+                return false;
+            };
+            apply_chdir(&dir, cmd_cwd, cmd_env, result);
+            return !result.unparseable;
+        }
         if matches!(
             long,
             "user"
                 | "group"
                 | "close-from"
-                | "chdir"
                 | "host"
                 | "prompt"
                 | "chroot"
@@ -3627,7 +3519,23 @@ fn parse_sudo_doas_opt(
             match c {
                 'A' | 'b' | 'B' | 'E' | 'H' | 'i' | 'k' | 'K' | 'l' | 'n' | 'P' | 's' | 'S'
                 | 'v' | 'V' | 'e' | 'L' => {}
-                'u' | 'g' | 'C' | 'D' | 'h' | 'p' | 'R' | 'T' | 'U' | 'r' | 't' => {
+                'D' => {
+                    let rest = chars.as_str();
+                    if !rest.is_empty() {
+                        apply_chdir(rest, cmd_cwd, cmd_env, result);
+                    } else {
+                        let Some(dir) = take_wrapper_arg(seg, result) else {
+                            result.mark_unparseable("missing sudo '-D' argument");
+                            return false;
+                        };
+                        apply_chdir(&dir, cmd_cwd, cmd_env, result);
+                    }
+                    if result.unparseable {
+                        return false;
+                    }
+                    break;
+                }
+                'u' | 'g' | 'C' | 'h' | 'p' | 'R' | 'T' | 'U' | 'r' | 't' => {
                     if chars.as_str().is_empty() && take_wrapper_arg(seg, result).is_none() {
                         result.mark_unparseable(format!("missing sudo '-{c}' argument"));
                         return false;
@@ -3746,22 +3654,40 @@ fn find_shell_c_arg<'a>(prog: &str, seg: &'a [String]) -> Result<Option<&'a str>
             }
             return Err(format!("unknown shell option '{arg}'"));
         }
-        if prog == "fish"
-            && let Some(attached) = arg.strip_prefix("-c")
-            && !attached.is_empty()
-        {
-            return Ok(Some(attached));
-        }
         if let Some(short) = arg.strip_prefix('-').or_else(|| arg.strip_prefix('+')) {
-            if short.is_empty() || !short.chars().all(|c| c.is_ascii_alphabetic()) {
+            if short.is_empty() {
                 return Err(format!("unknown shell option '{arg}'"));
             }
             let is_minus = arg.starts_with('-');
             let mut opt_args = 0usize;
-            for c in short.chars() {
+            let mut chars = short.chars();
+            while let Some(c) = chars.next() {
                 match c {
-                    'c' if is_minus => has_c = true,
-                    'o' | 'O' => opt_args += 1,
+                    'c' if is_minus => {
+                        let rest = chars.as_str();
+                        if !rest.is_empty() {
+                            if prog == "fish" {
+                                return Ok(Some(rest));
+                            }
+                            return Err(format!("ambiguous combined shell -c option '{arg}'"));
+                        }
+                        has_c = true;
+                    }
+                    'o' | 'O' => {
+                        let rest = chars.as_str();
+                        if !rest.is_empty() && prog == "zsh" {
+                            // zsh consumes attached option name (`-oerrexit`) instead of eating the next argv.
+                            break;
+                        }
+                        if !rest.is_empty()
+                            && !rest.chars().all(|ch| matches!(ch, 'o' | 'O'))
+                            && prog == "ksh"
+                        {
+                            // ksh93 also accepts attached `-o<optname>`.
+                            break;
+                        }
+                        opt_args += 1;
+                    }
                     'a' | 'b' | 'e' | 'f' | 'h' | 'i' | 'k' | 'l' | 'm' | 'n' | 'p' | 'r' | 's'
                     | 't' | 'u' | 'v' | 'x' | 'B' | 'C' | 'E' | 'H' | 'L' | 'N' | 'P' | 'T' => {}
                     _ => {
@@ -4266,10 +4192,10 @@ mod tests {
     }
 
     #[test]
-    fn test_sec_h6_dquote_param_expand_single_quote_literal() {
+    fn test_sec_h6_dquote_param_expand_single_quote_fails_closed() {
+        // Complex `${...}` containing quotes fails closed under H2/H3.
         let res = parse_commands("echo \"${x:-'}\"; rm -rf /; echo \"'}\"", Some("/"), None);
-        assert!(!res.unparseable, "reason: {:?}", res.unparseable_reason);
-        assert_eq!(cmd_names(&res), vec!["echo", "rm", "echo"]);
+        assert!(res.unparseable, "quote inside ${{...}} must fail closed");
     }
 
     #[test]
@@ -4383,5 +4309,191 @@ mod tests {
         let res = parse_commands("bash <<< 'echo $X'", Some("/"), None);
         assert!(!res.unparseable, "reason: {:?}", res.unparseable_reason);
         assert_eq!(cmd_names(&res), vec!["echo"]);
+    }
+
+    #[test]
+    fn test_audit_h1_h4_cmd_subst_comment_and_case() {
+        // H1: line continuation before comment containing `)` inside `$(...)`.
+        let res = parse_commands("echo \"$(echo a \\\n# )\nrm -rf /\n)\"", Some("/"), None);
+        assert!(
+            res.unparseable || cmd_names(&res).contains(&"rm"),
+            "H1 must either fail closed or extract rm: {res:?}"
+        );
+
+        // H1: `>&-` operator before comment containing `)` inside `$(...)`.
+        let res_fd = parse_commands("echo \"$(echo a>&-# )\nrm -rf /\n)\"", Some("/"), None);
+        assert!(
+            res_fd.unparseable || cmd_names(&res_fd).contains(&"rm"),
+            "H1 >&- before comment must fail closed or extract rm: {res_fd:?}"
+        );
+
+        // H4: `case` keyword inside `$(...)`.
+        let res_case = parse_commands("echo \"$(case x in x) rm -rf /;; esac)\"", Some("/"), None);
+        assert!(
+            res_case.unparseable || cmd_names(&res_case).contains(&"rm"),
+            "H4 case inside $(...) must fail closed or extract rm: {res_case:?}"
+        );
+
+        // Safe comment without `)` inside `$(...)` remains parseable.
+        let res_ok = parse_commands("echo \"$(# safe comment\necho ok)\"", Some("/"), None);
+        assert!(
+            !res_ok.unparseable,
+            "reason: {:?}",
+            res_ok.unparseable_reason
+        );
+        assert_eq!(cmd_names(&res_ok), vec!["echo", "echo"]);
+    }
+
+    #[test]
+    fn test_audit_h2_h3_complex_param_expand_fails_closed() {
+        for cmd in [
+            "echo \"${x#'\"'}\" ; rm -rf / ; echo }'\"'\\",
+            "echo ${x:-{} ; rm -rf / ; echo }",
+            "echo ${x:-$(rm -rf /)}",
+            "echo \"${x:-`rm -rf /`}\"",
+            "echo \"${x:-\"a\"}\"",
+        ] {
+            let res = parse_commands(cmd, Some("/"), None);
+            assert!(
+                res.unparseable,
+                "H2/H3 complex param expansion must fail closed: {cmd:?}"
+            );
+        }
+
+        // Simple forms remain parseable.
+        for cmd in [
+            "echo ${VAR}",
+            "echo ${#VAR}",
+            "echo ${VAR:-default}",
+            "echo \"${VAR:=default}\"",
+            "echo ${VAR:+alt}",
+            "echo ${VAR:?msg}",
+        ] {
+            let res = parse_commands(cmd, Some("/"), None);
+            assert!(!res.unparseable, "{cmd:?}: {:?}", res.unparseable_reason);
+            assert_eq!(cmd_names(&res), vec!["echo"]);
+        }
+    }
+
+    #[test]
+    fn test_audit_h5_arith_quotes_and_substs_fail_closed() {
+        for cmd in [
+            "echo $(( '$(rm -rf /)' ))",
+            "(( $(( $(rm -rf /) + $(true) )) ))",
+            "echo $(( \"$(rm -rf /)\" ))",
+            "echo $(( `rm -rf /` ))",
+            "(( '1' + 2 ))",
+            "(( $(rm -rf /) ))",
+        ] {
+            let res = parse_commands(cmd, Some("/"), None);
+            assert!(
+                res.unparseable,
+                "H5 quotes/substs in arithmetic must fail closed: {cmd:?}"
+            );
+        }
+
+        // Simple arithmetic without quotes or substitutions remains parseable.
+        let res = parse_commands("(( a = 1 + 2 )); echo $(( a + 3 ))", Some("/"), None);
+        assert!(!res.unparseable, "reason: {:?}", res.unparseable_reason);
+        assert_eq!(cmd_names(&res), vec!["echo"]);
+    }
+
+    #[test]
+    fn test_audit_h6_braces_only_split_at_cmd_start() {
+        let res = parse_commands("rm -rf } /", Some("/"), None);
+        assert!(!res.unparseable, "reason: {:?}", res.unparseable_reason);
+        assert_eq!(res.commands.len(), 1);
+        assert_eq!(res.commands[0].seg, vec!["rm", "-rf", "}", "/"]);
+
+        let res_open = parse_commands("rm -rf { /", Some("/"), None);
+        assert!(
+            !res_open.unparseable,
+            "reason: {:?}",
+            res_open.unparseable_reason
+        );
+        assert_eq!(res_open.commands.len(), 1);
+        assert_eq!(res_open.commands[0].seg, vec!["rm", "-rf", "{", "/"]);
+
+        // Command-position grouping `{ ...; }` still splits commands cleanly.
+        let res_grp = parse_commands("{ echo a; rm -rf /; }", Some("/"), None);
+        assert!(
+            !res_grp.unparseable,
+            "reason: {:?}",
+            res_grp.unparseable_reason
+        );
+        assert_eq!(cmd_names(&res_grp), vec!["echo", "rm"]);
+    }
+
+    #[test]
+    fn test_audit_h7_env_split_string_backslash_fails_closed() {
+        for cmd in [
+            "env -S 'rm\\_ -rf\\_ /'",
+            "env -S 'rm\\_-rf\\_/'",
+            "env --split-string='rm\\_-rf\\_/'",
+            "env --split-string 'rm\\_-rf\\_/'",
+        ] {
+            let res = parse_commands(cmd, Some("/"), None);
+            assert!(
+                res.unparseable,
+                "H7 backslash in env -S must fail closed: {cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_audit_m1_fish_combined_c_and_zsh_attached_o() {
+        let res_fish = parse_commands("fish -lchalt a", Some("/"), None);
+        assert!(
+            res_fish.unparseable || cmd_names(&res_fish) == vec!["halt"],
+            "M1 fish -lchalt a must extract halt or fail closed: {res_fish:?}"
+        );
+        assert_eq!(cmd_names(&res_fish), vec!["halt"]);
+
+        let res_zsh = parse_commands("zsh -oerrexit -c 'rm -rf /'", Some("/"), None);
+        assert!(
+            !res_zsh.unparseable,
+            "reason: {:?}",
+            res_zsh.unparseable_reason
+        );
+        assert_eq!(cmd_names(&res_zsh), vec!["rm"]);
+        assert_eq!(res_zsh.commands[0].seg, vec!["rm", "-rf", "/"]);
+    }
+
+    #[test]
+    fn test_audit_m2_sudo_chdir_tracks_cwd() {
+        let res = parse_commands("sudo -D /etc rm -rf passwd", Some("/workspace"), None);
+        assert!(!res.unparseable, "reason: {:?}", res.unparseable_reason);
+        assert_eq!(res.commands.len(), 1);
+        assert_eq!(res.commands[0].seg, vec!["rm", "-rf", "passwd"]);
+        assert_eq!(res.commands[0].cwd.as_deref(), Some("/etc"));
+
+        let res_long = parse_commands(
+            "sudo --chdir=/var/log rm -rf syslog",
+            Some("/workspace"),
+            None,
+        );
+        assert!(
+            !res_long.unparseable,
+            "reason: {:?}",
+            res_long.unparseable_reason
+        );
+        assert_eq!(res_long.commands[0].cwd.as_deref(), Some("/var/log"));
+
+        let res_rel = parse_commands("sudo --chdir sub rm -rf file", Some("/workspace"), None);
+        assert!(
+            !res_rel.unparseable,
+            "reason: {:?}",
+            res_rel.unparseable_reason
+        );
+        assert_eq!(res_rel.commands[0].cwd.as_deref(), Some("/workspace/sub"));
+
+        // Dynamic sudo -D sets cwd = None.
+        let res_dyn = parse_commands("sudo -D $UNKNOWN_DIR rm -rf file", Some("/workspace"), None);
+        assert!(
+            !res_dyn.unparseable,
+            "reason: {:?}",
+            res_dyn.unparseable_reason
+        );
+        assert_eq!(res_dyn.commands[0].cwd, None);
     }
 }
