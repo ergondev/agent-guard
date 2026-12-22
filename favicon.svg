@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <radialGradient id="ag-bg" cx="35%" cy="28%" r="82%">
+      <stop offset="0%" stop-color="#1D2433"/>
+      <stop offset="55%" stop-color="#111622"/>
+      <stop offset="100%" stop-color="#090C13"/>
+    </radialGradient>
+    <linearGradient id="ag-spec" x1="18" y1="18" x2="110" y2="110" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3EE8C8"/>
+      <stop offset="35%" stop-color="#48B5E8"/>
+      <stop offset="70%" stop-color="#7C6CF0"/>
+      <stop offset="100%" stop-color="#D94BB5"/>
+    </linearGradient>
+    <pattern id="ag-weave" width="12" height="12" patternUnits="userSpaceOnUse" patternTransform="rotate(-45)">
+      <rect width="6" height="12" fill="#FFFFFF" fill-opacity="0.038"/>
+      <rect x="6" width="6" height="12" fill="#000000" fill-opacity="0.06"/>
+    </pattern>
+    <filter id="ag-grain" x="0%" y="0%" width="100%" height="100%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.92" numOctaves="3" stitchTiles="stitch" result="n"/>
+      <feColorMatrix type="saturate" values="0" in="n" result="g"/>
+      <feComponentTransfer in="g" result="a">
+        <feFuncA type="linear" slope="0.075"/>
+      </feComponentTransfer>
+    </filter>
+    <filter id="ag-glow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="2.4" result="b"/>
+      <feMerge>
+        <feMergeNode in="b"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <clipPath id="ag-clip">
+      <rect x="4" y="4" width="120" height="120" rx="28"/>
+    </clipPath>
+    <linearGradient id="ag-crimson" x1="34" y1="24" x2="94" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FCA5A5"/>
+      <stop offset="48%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#EF4444"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#ag-clip)">
+    <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#ag-bg)"/>
+    <rect x="4" y="4" width="120" height="120" fill="url(#ag-weave)"/>
+    <rect x="4" y="4" width="120" height="120" fill="#FFFFFF" filter="url(#ag-grain)"/>
+    <!-- Subtle dark inner vignette for matte depth -->
+    <rect x="6" y="6" width="116" height="116" rx="26" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="1.5"/>
+    <g filter="url(#ag-glow)">
+      <!-- Twin horizontal guard PCB traces -->
+      <line x1="27" y1="59" x2="36" y2="59" stroke="url(#ag-crimson)" stroke-width="6" stroke-linecap="round"/>
+      <line x1="92" y1="59" x2="101" y2="59" stroke="url(#ag-crimson)" stroke-width="6" stroke-linecap="round"/>
+      <!-- Outer PCB terminal rings -->
+      <circle cx="21" cy="59" r="6.5" fill="#0F141E" stroke="#FCA5A5" stroke-width="5"/>
+      <circle cx="107" cy="59" r="6.5" fill="#0F141E" stroke="#EF4444" stroke-width="5"/>
+      <!-- Bold geometric PCB circuit shield outline -->
+      <path d="M 64 24 L 93 36 L 93 62 C 93 82 79 97 64 105 C 49 97 35 82 35 62 L 35 36 Z" fill="#0B0F17" stroke="url(#ag-crimson)" stroke-width="6.5" stroke-linejoin="round"/>
+      <!-- Subtle spectral accent lines flanking the core -->
+      <line x1="64" y1="36" x2="64" y2="46" stroke="url(#ag-spec)" stroke-width="5" stroke-linecap="round"/>
+      <line x1="64" y1="74" x2="64" y2="90" stroke="url(#ag-spec)" stroke-width="5" stroke-linecap="round"/>
+      <!-- Central policy checkpoint / guard core node -->
+      <circle cx="64" cy="60" r="13.5" fill="#0F141E" stroke="url(#ag-crimson)" stroke-width="5.5"/>
+      <circle cx="64" cy="60" r="5.5" fill="#FCA5A5"/>
+    </g>
+  </g>
+  <rect x="5" y="5" width="118" height="118" rx="27" stroke="#94A3B8" stroke-opacity="0.3" stroke-width="2"/>
+</svg>
