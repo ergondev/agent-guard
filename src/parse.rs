@@ -34,6 +34,15 @@ const MAX_WRAPPER_DEPTH: usize = 64;
 /// Maximum byte length allowed for any single physical input line.
 pub const MAX_LINE_BYTES: usize = 262_144;
 
+/// Maximum byte length allowed for a tracked working directory (`cwd`).
+pub const MAX_CWD_BYTES: usize = 4096;
+
+/// Maximum number of prefix variable assignments allowed on a single command.
+pub const MAX_PREFIX_ASSIGNS: usize = 64;
+
+/// Maximum total byte size (keys + values) of prefix variable assignments on a single command.
+pub const MAX_PREFIX_ASSIGN_BYTES: usize = 65_536;
+
 /// Underlying map for tracked shell variables.
 /// `None` indicates the variable was assigned an unknown, dynamic, or oversized value.
 pub type EnvMap = BTreeMap<String, Option<String>>;
@@ -52,7 +61,7 @@ const SHELL_KEYWORDS: &[&str] = &[
 pub struct ParsedCommand {
     pub seg: Vec<String>,
     pub assigns: BTreeMap<String, String>,
-    pub cwd: Option<String>,
+    pub cwd: Option<Arc<str>>,
     pub env: Env,
 }
 
@@ -94,7 +103,6 @@ struct ParseBudget {
     max_steps: usize,
     env_snapshot_bytes: usize,
     max_env_snapshot_bytes: usize,
-    env_exhausted: bool,
     empty_env: Env,
 }
 
@@ -107,7 +115,6 @@ impl ParseBudget {
             max_steps: MAX_PARSE_STEPS,
             env_snapshot_bytes: 0,
             max_env_snapshot_bytes: MAX_ENV_SNAPSHOT_BYTES,
-            env_exhausted: false,
             empty_env: Arc::new(EnvMap::new()),
         }
     }
@@ -151,10 +158,15 @@ fn env_map_bytes(map: &EnvMap) -> usize {
         .sum()
 }
 
-fn env_set(env: &mut Env, key: String, mut val: Option<String>, budget: &mut ParseBudget) {
-    if budget.env_exhausted {
-        *env = Arc::clone(&budget.empty_env);
-        return;
+fn env_set(
+    env: &mut Env,
+    key: String,
+    val: Option<String>,
+    result: &mut ParseResult,
+    budget: &mut ParseBudget,
+) -> bool {
+    if result.unparseable {
+        return false;
     }
 
     let existing_val_bytes = env
@@ -164,8 +176,8 @@ fn env_set(env: &mut Env, key: String, mut val: Option<String>, budget: &mut Par
     let key_exists = env.contains_key(&key);
 
     if !key_exists && env.len() >= MAX_ENV_VARS {
-        // Variable count cap reached: avoid unbounded key growth.
-        return;
+        result.mark_unparseable("tracked environment variable count limit exceeded");
+        return false;
     }
 
     let current_bytes = env_map_bytes(env);
@@ -177,8 +189,8 @@ fn env_set(env: &mut Env, key: String, mut val: Option<String>, budget: &mut Par
         .saturating_add(new_val_bytes);
 
     if projected_bytes > MAX_TOTAL_ENV_BYTES {
-        // Downgrade oversized entry to unknown (`None`) so total env bytes stay capped.
-        val = None;
+        result.mark_unparseable("tracked environment byte size limit exceeded");
+        return false;
     }
 
     let clone_cost = if Arc::strong_count(env) > 1 {
@@ -188,29 +200,33 @@ fn env_set(env: &mut Env, key: String, mut val: Option<String>, budget: &mut Par
     } else {
         0
     };
-    let delta_cost = added_key_bytes.saturating_add(val.as_deref().map_or(0, str::len));
+    let delta_cost = added_key_bytes.saturating_add(new_val_bytes);
     let next_snapshot_bytes = budget
         .env_snapshot_bytes
         .saturating_add(clone_cost)
         .saturating_add(delta_cost);
 
     if next_snapshot_bytes > budget.max_env_snapshot_bytes {
-        budget.env_exhausted = true;
-        *env = Arc::clone(&budget.empty_env);
-        return;
+        result.mark_unparseable("tracked environment snapshot byte budget exceeded");
+        return false;
     }
 
     budget.env_snapshot_bytes = next_snapshot_bytes;
     Arc::make_mut(env).insert(key, val);
+    true
 }
 
-fn env_remove(env: &mut Env, key: &str, budget: &mut ParseBudget) {
-    if budget.env_exhausted {
-        *env = Arc::clone(&budget.empty_env);
-        return;
+fn env_remove(
+    env: &mut Env,
+    key: &str,
+    result: &mut ParseResult,
+    budget: &mut ParseBudget,
+) -> bool {
+    if result.unparseable {
+        return false;
     }
     if !env.contains_key(key) {
-        return;
+        return true;
     }
     let clone_cost = if Arc::strong_count(env) > 1 {
         env_map_bytes(env)
@@ -221,12 +237,12 @@ fn env_remove(env: &mut Env, key: &str, budget: &mut ParseBudget) {
     };
     let next_snapshot_bytes = budget.env_snapshot_bytes.saturating_add(clone_cost);
     if next_snapshot_bytes > budget.max_env_snapshot_bytes {
-        budget.env_exhausted = true;
-        *env = Arc::clone(&budget.empty_env);
-        return;
+        result.mark_unparseable("tracked environment snapshot byte budget exceeded");
+        return false;
     }
     budget.env_snapshot_bytes = next_snapshot_bytes;
     Arc::make_mut(env).remove(key);
+    true
 }
 
 fn env_clear(env: &mut Env, budget: &mut ParseBudget) {
@@ -272,6 +288,7 @@ struct WordTok {
     unquoted: String,
     quoted: bool,
     has_brace_expansion: bool,
+    has_dynamic_var: bool,
     substitutions: Vec<String>,
 }
 
@@ -350,9 +367,12 @@ impl<'a, 'b> Lexer<'a, 'b> {
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             match b {
-                b' ' | b'\t' | b'\r' => {
+                b' ' | b'\t' => {
                     self.pos += 1;
                     self.at_word_start = true;
+                }
+                b'\r' => {
+                    return Err("unquoted carriage return in shell input".into());
                 }
                 b'\n' => {
                     self.budget.step_err()?;
@@ -425,7 +445,7 @@ impl<'a, 'b> Lexer<'a, 'b> {
                             self.tokens.push(Token::ArithCmd {
                                 substitutions: subs,
                             });
-                            self.at_word_start = false;
+                            self.at_word_start = true;
                         } else {
                             // Nested subshells `((cmd); ...)`: emit single `(`.
                             self.pos += 1;
@@ -442,7 +462,7 @@ impl<'a, 'b> Lexer<'a, 'b> {
                     self.budget.step_err()?;
                     self.pos += 1;
                     self.tokens.push(Token::Op(Op::RParen));
-                    self.at_word_start = false;
+                    self.at_word_start = true;
                 }
                 b'<' | b'>' => {
                     self.budget.step_err()?;
@@ -584,7 +604,7 @@ impl<'a, 'b> Lexer<'a, 'b> {
             if self.peek() == Some(b'-') {
                 self.pos += 1;
                 self.tokens.push(Token::Redirect(RedirectOp::SelfContained));
-                self.at_word_start = false;
+                self.at_word_start = true;
                 return Ok(());
             }
             if self.peek().is_some_and(|c| c.is_ascii_digit()) {
@@ -596,21 +616,12 @@ impl<'a, 'b> Lexer<'a, 'b> {
                 if matches!(
                     next_after,
                     None | Some(
-                        b' ' | b'\t'
-                            | b'\r'
-                            | b'\n'
-                            | b';'
-                            | b'|'
-                            | b'&'
-                            | b'('
-                            | b')'
-                            | b'<'
-                            | b'>'
+                        b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>'
                     )
                 ) {
                     self.pos = i;
                     self.tokens.push(Token::Redirect(RedirectOp::SelfContained));
-                    self.at_word_start = false;
+                    self.at_word_start = true;
                     return Ok(());
                 }
             }
@@ -633,6 +644,7 @@ impl<'a, 'b> Lexer<'a, 'b> {
     fn consume_pending_heredocs(&mut self) -> Result<(), String> {
         let pending = std::mem::take(&mut self.pending_heredocs);
         for hd in pending {
+            let quoted = self.heredocs[hd.id].quoted;
             let mut body = String::new();
             let mut found = false;
             while self.pos < self.bytes.len() {
@@ -655,6 +667,9 @@ impl<'a, 'b> Lexer<'a, 'b> {
                 if check_line == hd.delimiter {
                     found = true;
                     break;
+                }
+                if !quoted && raw_line.ends_with('\\') {
+                    return Err("line continuation backslash in unquoted heredoc".into());
                 }
                 body.push_str(check_line);
                 if has_nl {
@@ -681,7 +696,11 @@ impl<'a, 'b> Lexer<'a, 'b> {
         let mut paren_depth: usize = 0;
         let mut subs = Vec::new();
         while p < self.bytes.len() {
+            self.budget.step_err()?;
             match self.bytes[p] {
+                b'\r' => {
+                    return Err("unquoted carriage return in arithmetic command".into());
+                }
                 b'\\' => {
                     p += 2;
                 }
@@ -777,14 +796,18 @@ impl<'a, 'b> Lexer<'a, 'b> {
         let mut unquoted = String::new();
         let mut quoted = false;
         let mut has_brace_expansion = false;
+        let mut has_dynamic_var = false;
         let mut brace_has_sep: Vec<bool> = Vec::new();
         let mut substitutions = Vec::new();
 
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             match b {
-                b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>' => {
+                b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>' => {
                     break;
+                }
+                b'\r' => {
+                    return Err("unquoted carriage return in shell input".into());
                 }
                 b'\\' => {
                     if self.peek_at(1) == Some(b'\n') {
@@ -845,9 +868,11 @@ impl<'a, 'b> Lexer<'a, 'b> {
                             substitutions.extend(extra_subs);
                             self.pos = next_p;
                         } else if db == b'$' && self.peek_at(1) == Some(b'{') {
+                            has_dynamic_var = true;
                             let (next_p, extra_subs) = scan_param_expand_slice(
                                 self.src,
                                 self.pos + 2,
+                                true,
                                 self.base_depth + 1,
                                 self.budget,
                             )?;
@@ -866,6 +891,9 @@ impl<'a, 'b> Lexer<'a, 'b> {
                             substitutions.push(body);
                             self.pos = next_p;
                         } else {
+                            if db == b'$' && is_shell_var_start(self.peek_at(1)) {
+                                has_dynamic_var = true;
+                            }
                             let ch = self.next_char();
                             unquoted.push(ch);
                         }
@@ -901,6 +929,9 @@ impl<'a, 'b> Lexer<'a, 'b> {
                                 '?' => unquoted.push('?'),
                                 'x' => {
                                     let val = self.read_hex_digits(2)?;
+                                    if val == 0 {
+                                        return Err("NUL byte in ANSI-C quote".into());
+                                    }
                                     if val > 0x7f {
                                         return Err("non-ASCII ANSI-C hex escape".into());
                                     }
@@ -908,12 +939,18 @@ impl<'a, 'b> Lexer<'a, 'b> {
                                 }
                                 'u' => {
                                     let val = self.read_hex_digits(4)?;
+                                    if val == 0 {
+                                        return Err("NUL byte in ANSI-C quote".into());
+                                    }
                                     let ch = char::from_u32(val)
                                         .ok_or("invalid ANSI-C \\u unicode escape")?;
                                     unquoted.push(ch);
                                 }
                                 'U' => {
                                     let val = self.read_hex_digits(8)?;
+                                    if val == 0 {
+                                        return Err("NUL byte in ANSI-C quote".into());
+                                    }
                                     let ch = char::from_u32(val)
                                         .ok_or("invalid ANSI-C \\U unicode escape")?;
                                     unquoted.push(ch);
@@ -930,6 +967,9 @@ impl<'a, 'b> Lexer<'a, 'b> {
                                             break;
                                         }
                                     }
+                                    if val == 0 {
+                                        return Err("NUL byte in ANSI-C quote".into());
+                                    }
                                     if val > 0x7f {
                                         return Err("non-ASCII ANSI-C octal escape".into());
                                     }
@@ -944,21 +984,35 @@ impl<'a, 'b> Lexer<'a, 'b> {
                                         return Err("invalid ANSI-C control escape".into());
                                     }
                                     self.pos += 1;
-                                    unquoted.push((ctrl.to_ascii_uppercase() ^ 0x40) as char);
+                                    let decoded = ctrl.to_ascii_uppercase() ^ 0x40;
+                                    if decoded == 0 {
+                                        return Err("NUL byte in ANSI-C quote".into());
+                                    }
+                                    unquoted.push(decoded as char);
                                 }
                                 other => {
+                                    if other == '\0' {
+                                        return Err("NUL byte in ANSI-C quote".into());
+                                    }
                                     unquoted.push('\\');
                                     unquoted.push(other);
                                 }
                             }
                         } else {
                             let ch = self.next_char();
+                            if ch == '\0' {
+                                return Err("NUL byte in ANSI-C quote".into());
+                            }
                             unquoted.push(ch);
                         }
                     }
                     if self.pos >= self.bytes.len() {
                         return Err("unclosed ANSI-C quote".into());
                     }
+                    self.pos += 1;
+                }
+                b'$' if self.peek_at(1) == Some(b'"') => {
+                    // Locale-translated double-quoted string `$"..."`: treat as `"..."`.
                     self.pos += 1;
                 }
                 b'$' if self.peek_at(1) == Some(b'(') => {
@@ -976,9 +1030,11 @@ impl<'a, 'b> Lexer<'a, 'b> {
                     self.pos = next_p;
                 }
                 b'$' if self.peek_at(1) == Some(b'{') => {
+                    has_dynamic_var = true;
                     let (next_p, extra_subs) = scan_param_expand_slice(
                         self.src,
                         self.pos + 2,
+                        false,
                         self.base_depth + 1,
                         self.budget,
                     )?;
@@ -1029,6 +1085,9 @@ impl<'a, 'b> Lexer<'a, 'b> {
                     unquoted.push('}');
                 }
                 _ => {
+                    if b == b'$' && is_shell_var_start(self.peek_at(1)) {
+                        has_dynamic_var = true;
+                    }
                     let ch = self.next_char();
                     unquoted.push(ch);
                 }
@@ -1041,6 +1100,7 @@ impl<'a, 'b> Lexer<'a, 'b> {
             unquoted,
             quoted,
             has_brace_expansion,
+            has_dynamic_var,
             substitutions,
         })
     }
@@ -1074,6 +1134,16 @@ impl<'a, 'b> Lexer<'a, 'b> {
         self.pos = end_pos;
         Ok(body)
     }
+}
+
+fn is_shell_var_start(next: Option<u8>) -> bool {
+    matches!(
+        next,
+        Some(b'{')
+            | Some(b'_')
+            | Some(b'@' | b'*' | b'#' | b'?' | b'-' | b'$' | b'!')
+            | Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9')
+    )
 }
 
 /// Scan `$(...)` or `$((...))` starting at `$`.
@@ -1126,7 +1196,11 @@ fn scan_arith_expand(
     let mut paren_depth: usize = 0;
     let mut subs = Vec::new();
     while p < bytes.len() {
+        budget.step_err()?;
         match bytes[p] {
+            b'\r' => {
+                return Err("unquoted carriage return in arithmetic expansion".into());
+            }
             b'\\' => {
                 p += 2;
             }
@@ -1217,11 +1291,14 @@ fn scan_cmd_subst_body(
     }
     let bytes = src.as_bytes();
     let mut p = start;
-    let mut paren_depth: usize = 1;
+    let mut paren_is_proc_subst: Vec<bool> = Vec::new();
     let mut at_word_start = true;
     while p < bytes.len() {
         let b = bytes[p];
         match b {
+            b'\r' => {
+                return Err("unquoted carriage return in command substitution".into());
+            }
             b'\\' => {
                 p += 2;
                 at_word_start = false;
@@ -1251,6 +1328,10 @@ fn scan_cmd_subst_body(
                     } else if bytes[p] == b'$' && bytes.get(p + 1) == Some(&b'(') {
                         let (next_p, _, _) = scan_dollar_paren_full(src, p, depth + 1, budget)?;
                         p = next_p;
+                    } else if bytes[p] == b'$' && bytes.get(p + 1) == Some(&b'{') {
+                        let (next_p, _) =
+                            scan_param_expand_slice(src, p + 2, true, depth + 1, budget)?;
+                        p = next_p;
                     } else if bytes[p] == b'`' {
                         let (next_p, _) = scan_backtick_slice(src, p + 1, true, depth + 1, budget)?;
                         p = next_p;
@@ -1269,25 +1350,35 @@ fn scan_cmd_subst_body(
                 p = next_p;
                 at_word_start = false;
             }
+            b'$' if bytes.get(p + 1) == Some(&b'{') => {
+                let (next_p, _) = scan_param_expand_slice(src, p + 2, false, depth + 1, budget)?;
+                p = next_p;
+                at_word_start = false;
+            }
             b'`' => {
                 let (next_p, _) = scan_backtick_slice(src, p + 1, false, depth + 1, budget)?;
                 p = next_p;
                 at_word_start = false;
             }
+            b'<' | b'>' if bytes.get(p + 1) == Some(&b'(') => {
+                paren_is_proc_subst.push(true);
+                p += 2;
+                at_word_start = true;
+            }
             b'(' => {
-                paren_depth += 1;
+                paren_is_proc_subst.push(false);
                 p += 1;
                 at_word_start = true;
             }
             b')' => {
-                paren_depth -= 1;
-                if paren_depth == 0 {
+                if let Some(is_ps) = paren_is_proc_subst.pop() {
+                    p += 1;
+                    at_word_start = !is_ps;
+                } else {
                     return Ok((p + 1, src[start..p].to_string()));
                 }
-                p += 1;
-                at_word_start = false;
             }
-            b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' => {
+            b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' => {
                 p += 1;
                 at_word_start = true;
             }
@@ -1301,9 +1392,11 @@ fn scan_cmd_subst_body(
 }
 
 /// Scan `${ ... }` starting right after `${`.
+/// When `in_dquote` is `true`, single quotes `'` are literal and never start single-quoted mode.
 fn scan_param_expand_slice(
     src: &str,
     start: usize,
+    in_dquote: bool,
     depth: usize,
     budget: &mut ParseBudget,
 ) -> Result<(usize, Vec<String>), String> {
@@ -1317,10 +1410,13 @@ fn scan_param_expand_slice(
     let mut subs = Vec::new();
     while p < bytes.len() {
         match bytes[p] {
+            b'\r' if !in_dquote => {
+                return Err("unquoted carriage return in parameter expansion".into());
+            }
             b'\\' => {
                 p += 2;
             }
-            b'\'' => {
+            b'\'' if !in_dquote => {
                 p += 1;
                 while p < bytes.len() && bytes[p] != b'\'' {
                     p += 1;
@@ -1341,6 +1437,11 @@ fn scan_param_expand_slice(
                         if let Some(s) = body {
                             subs.push(s);
                         }
+                        subs.extend(extra);
+                        p = next_p;
+                    } else if bytes[p] == b'$' && bytes.get(p + 1) == Some(&b'{') {
+                        let (next_p, extra) =
+                            scan_param_expand_slice(src, p + 2, true, depth + 1, budget)?;
                         subs.extend(extra);
                         p = next_p;
                     } else if bytes[p] == b'`' {
@@ -1366,7 +1467,8 @@ fn scan_param_expand_slice(
                 p = next_p;
             }
             b'$' if bytes.get(p + 1) == Some(&b'{') => {
-                let (next_p, extra) = scan_param_expand_slice(src, p + 2, depth + 1, budget)?;
+                let (next_p, extra) =
+                    scan_param_expand_slice(src, p + 2, in_dquote, depth + 1, budget)?;
                 subs.extend(extra);
                 p = next_p;
             }
@@ -1462,7 +1564,8 @@ fn extract_heredoc_substitutions(
                 p = next_p;
             }
             b'$' if bytes.get(p + 1) == Some(&b'{') => {
-                let (next_p, extra) = scan_param_expand_slice(body, p + 2, depth + 1, budget)?;
+                let (next_p, extra) =
+                    scan_param_expand_slice(body, p + 2, true, depth + 1, budget)?;
                 subs.extend(extra);
                 p = next_p;
             }
@@ -1526,32 +1629,57 @@ fn heredoc_has_dynamic_vars(body: &str) -> bool {
     false
 }
 
+enum VarExpandResult {
+    Ok(String),
+    Unknown,
+    LimitExceeded,
+}
+
 /// Expand leading `~` and `$VAR` / `${VAR}` references using `env` and process environment.
 ///
 /// Enforces [`MAX_VAR_EXPAND_BYTES`]: if expansion exceeds the limit, returns `None`.
 /// Also returns `None` if any referenced variable is unknown or dynamic command substitution remains.
 pub fn expand_path(p: Option<&str>, env: &Env) -> Option<String> {
-    let raw = p?;
-    let expanded = expand_vars_bounded(raw, env)?;
+    match expand_path_with_limit(p, env, MAX_VAR_EXPAND_BYTES) {
+        VarExpandResult::Ok(s) => Some(s),
+        VarExpandResult::Unknown | VarExpandResult::LimitExceeded => None,
+    }
+}
+
+fn expand_path_with_limit(p: Option<&str>, env: &Env, max_bytes: usize) -> VarExpandResult {
+    let Some(raw) = p else {
+        return VarExpandResult::Unknown;
+    };
+    let expanded = match expand_vars_bounded_with_limit(raw, env, max_bytes) {
+        VarExpandResult::Ok(s) => s,
+        other => return other,
+    };
     let with_home = if expanded.starts_with('~') {
         path::expanduser(&expanded)
     } else {
         expanded
     };
-    if with_home.len() > MAX_VAR_EXPAND_BYTES {
-        return None;
+    if with_home.len() > max_bytes {
+        return VarExpandResult::LimitExceeded;
     }
     if with_home.contains('$') || with_home.contains('`') {
-        return None;
+        return VarExpandResult::Unknown;
     }
-    Some(with_home)
+    VarExpandResult::Ok(with_home)
 }
 
 /// Expand `$VAR` and `${VAR}` references in `s`, enforcing [`MAX_VAR_EXPAND_BYTES`].
 /// Returns `None` if any referenced variable is unknown or if the expanded result exceeds the cap.
 fn expand_vars_bounded(s: &str, env: &Env) -> Option<String> {
+    match expand_vars_bounded_with_limit(s, env, MAX_VAR_EXPAND_BYTES) {
+        VarExpandResult::Ok(out) => Some(out),
+        VarExpandResult::Unknown | VarExpandResult::LimitExceeded => None,
+    }
+}
+
+fn expand_vars_bounded_with_limit(s: &str, env: &Env, max_bytes: usize) -> VarExpandResult {
     let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len().min(MAX_VAR_EXPAND_BYTES));
+    let mut out = String::with_capacity(s.len().min(max_bytes));
     let mut p = 0;
     while p < bytes.len() {
         if bytes[p] == b'$' {
@@ -1563,16 +1691,18 @@ fn expand_vars_bounded(s: &str, env: &Env) -> Option<String> {
                 }
                 if end < bytes.len() && is_valid_ident(&s[start..end]) {
                     let name = &s[start..end];
-                    let val = lookup_var(name, env)?;
-                    if out.len().saturating_add(val.len()) > MAX_VAR_EXPAND_BYTES {
-                        return None;
+                    let Some(val) = lookup_var(name, env) else {
+                        return VarExpandResult::Unknown;
+                    };
+                    if out.len().saturating_add(val.len()) > max_bytes {
+                        return VarExpandResult::LimitExceeded;
                     }
                     out.push_str(&val);
                     p = end + 1;
                     continue;
                 }
                 // Complex `${...}` expression -> unknown.
-                return None;
+                return VarExpandResult::Unknown;
             }
             if bytes
                 .get(p + 1)
@@ -1586,26 +1716,28 @@ fn expand_vars_bounded(s: &str, env: &Env) -> Option<String> {
                     end += 1;
                 }
                 let name = &s[start..end];
-                let val = lookup_var(name, env)?;
-                if out.len().saturating_add(val.len()) > MAX_VAR_EXPAND_BYTES {
-                    return None;
+                let Some(val) = lookup_var(name, env) else {
+                    return VarExpandResult::Unknown;
+                };
+                if out.len().saturating_add(val.len()) > max_bytes {
+                    return VarExpandResult::LimitExceeded;
                 }
                 out.push_str(&val);
                 p = end;
                 continue;
             }
             if matches!(bytes.get(p + 1), Some(b'(')) {
-                return None;
+                return VarExpandResult::Unknown;
             }
         }
         let ch = s[p..].chars().next().expect("valid UTF-8");
-        if out.len().saturating_add(ch.len_utf8()) > MAX_VAR_EXPAND_BYTES {
-            return None;
+        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+            return VarExpandResult::LimitExceeded;
         }
         out.push(ch);
         p += ch.len_utf8();
     }
-    Some(out)
+    VarExpandResult::Ok(out)
 }
 
 fn lookup_var(name: &str, env: &Env) -> Option<String> {
@@ -1639,16 +1771,7 @@ fn split_assignment(word: &str) -> Option<(&str, &str, bool)> {
     }
 }
 
-fn eval_assignment_value(
-    name: &str,
-    val: &str,
-    is_append: bool,
-    env: &Env,
-    budget: &ParseBudget,
-) -> Option<String> {
-    if budget.env_exhausted {
-        return None;
-    }
+fn eval_assignment_value(name: &str, val: &str, is_append: bool, env: &Env) -> Option<String> {
     let expanded = expand_vars_bounded(val, env)?;
     if !is_append {
         return Some(expanded);
@@ -1696,11 +1819,27 @@ pub fn parse_commands_with_env(
     script: &str,
     initial_cwd: Option<&str>,
     initial_env: Option<Env>,
-) -> (ParseResult, Env, Option<String>) {
+) -> (ParseResult, Env, Option<Arc<str>>) {
     let mut env = initial_env.unwrap_or_else(|| Arc::new(EnvMap::new()));
-    let mut cwd = initial_cwd.map(path::normpath);
-    let mut dir_stack: Vec<Option<String>> = Vec::new();
     let mut result = ParseResult::new();
+    let mut cwd: Option<Arc<str>> = match initial_cwd {
+        Some(raw) => {
+            if raw.len() > MAX_CWD_BYTES {
+                result.mark_unparseable("initial working directory exceeds MAX_CWD_BYTES");
+                None
+            } else {
+                let norm = path::normpath(raw);
+                if norm.len() > MAX_CWD_BYTES {
+                    result.mark_unparseable("initial working directory exceeds MAX_CWD_BYTES");
+                    None
+                } else {
+                    Some(Arc::from(norm))
+                }
+            }
+        }
+        None => None,
+    };
+    let mut dir_stack: Vec<Option<Arc<str>>> = Vec::new();
     let mut budget = ParseBudget::new();
     parse_script_into(
         script,
@@ -1726,8 +1865,8 @@ pub fn simple_commands(
 #[derive(Clone)]
 struct SubshellFrame {
     env: Env,
-    cwd: Option<String>,
-    dir_stack: Vec<Option<String>>,
+    cwd: Option<Arc<str>>,
+    dir_stack: Vec<Option<Arc<str>>>,
 }
 
 struct SimpleCmdBuf {
@@ -1760,9 +1899,9 @@ impl SimpleCmdBuf {
 
 fn parse_script_into(
     script: &str,
-    cwd: &mut Option<String>,
+    cwd: &mut Option<Arc<str>>,
     env: &mut Env,
-    dir_stack: &mut Vec<Option<String>>,
+    dir_stack: &mut Vec<Option<Arc<str>>>,
     depth: usize,
     result: &mut ParseResult,
     budget: &mut ParseBudget,
@@ -1956,9 +2095,9 @@ fn flush_pipeline(
     in_pipeline: &mut bool,
     background: bool,
     heredocs: &[HereDocBody],
-    cwd: &mut Option<String>,
+    cwd: &mut Option<Arc<str>>,
     env: &mut Env,
-    dir_stack: &mut Vec<Option<String>>,
+    dir_stack: &mut Vec<Option<Arc<str>>>,
     depth: usize,
     result: &mut ParseResult,
     budget: &mut ParseBudget,
@@ -2008,9 +2147,9 @@ fn flush_pipeline(
 fn process_simple_cmd(
     cmd: SimpleCmdBuf,
     heredocs: &[HereDocBody],
-    cwd: &mut Option<String>,
+    cwd: &mut Option<Arc<str>>,
     env: &mut Env,
-    dir_stack: &mut Vec<Option<String>>,
+    dir_stack: &mut Vec<Option<Arc<str>>>,
     depth: usize,
     result: &mut ParseResult,
     budget: &mut ParseBudget,
@@ -2115,51 +2254,54 @@ fn process_simple_cmd(
         return;
     }
 
-    let brace_words: Vec<String> = cmd
+    let mut seg_items: Vec<(String, bool)> = cmd
         .words
-        .iter()
-        .filter(|w| w.has_brace_expansion)
-        .map(|w| w.unquoted.clone())
+        .into_iter()
+        .map(|w| (w.unquoted, w.has_brace_expansion))
         .collect();
-    let mut seg: Vec<String> = cmd.words.into_iter().map(|w| w.unquoted).collect();
 
     // Strip leading shell keywords (`if`, `then`, `do`, `!`, etc.).
-    while let Some(first) = seg.first() {
-        if SHELL_KEYWORDS.contains(&first.as_str()) {
-            seg.remove(0);
+    while let Some((first, has_brace)) = seg_items.first() {
+        if !has_brace && SHELL_KEYWORDS.contains(&first.as_str()) {
+            seg_items.remove(0);
         } else {
             break;
         }
     }
 
-    if seg.is_empty() {
+    if seg_items.is_empty() {
         return;
     }
 
-    // 4. Collect leading `NAME=VALUE` and `NAME+=VALUE` assignments.
+    // 4. Collect leading `NAME=VALUE` and `NAME+=VALUE` assignments (bounded).
     let mut assigns: BTreeMap<String, String> = BTreeMap::new();
+    let mut assign_bytes: usize = 0;
     let mut assign_vals: Vec<(String, Option<String>)> = Vec::new();
-    while let Some(first) = seg.first() {
+    while let Some((first, _)) = seg_items.first() {
         if let Some((name, val, is_append)) = split_assignment(first) {
-            let expanded = eval_assignment_value(name, val, is_append, env, budget);
-            assigns.insert(name.to_string(), val.to_string());
+            if !record_prefix_assign(&mut assigns, &mut assign_bytes, name, val, result) {
+                return;
+            }
+            let expanded = eval_assignment_value(name, val, is_append, env);
             assign_vals.push((name.to_string(), expanded));
-            seg.remove(0);
+            seg_items.remove(0);
         } else {
             break;
         }
     }
 
     // Pure variable assignment command (`FOO=bar` / `FOO+=bar`): persist into `env` via copy-on-write.
-    if seg.is_empty() {
+    if seg_items.is_empty() {
         for (k, v) in assign_vals {
-            env_set(env, k, v, budget);
+            if !env_set(env, k, v, result, budget) {
+                return;
+            }
         }
         return;
     }
 
     // Reject unquoted brace expansion in the command head (e.g. `{rm,-rf,/}`).
-    if brace_words.iter().any(|bw| bw == &seg[0]) {
+    if seg_items[0].1 {
         result.mark_unparseable("brace expansion in command head");
         return;
     }
@@ -2168,25 +2310,30 @@ fn process_simple_cmd(
     let mut cmd_env = Arc::clone(env);
     if !assign_vals.is_empty() {
         for (k, v) in assign_vals {
-            env_set(&mut cmd_env, k, v, budget);
+            if !env_set(&mut cmd_env, k, v, result, budget) {
+                return;
+            }
         }
     }
 
     // 5. Handle `export`, `local`, `readonly`, `declare`, `typeset`, `unset` builtins.
-    let head0 = path::basename(&seg[0]);
+    let head0 = path::basename(&seg_items[0].0);
     if matches!(
         head0.as_str(),
         "export" | "local" | "readonly" | "declare" | "typeset"
     ) {
-        for arg in seg.iter().skip(1) {
+        for (arg, _) in seg_items.iter().skip(1) {
             if arg.starts_with('-') {
                 continue;
             }
             if let Some((name, val, is_append)) = split_assignment(arg) {
-                let expanded = eval_assignment_value(name, val, is_append, &cmd_env, budget);
-                env_set(env, name.to_string(), expanded, budget);
+                let expanded = eval_assignment_value(name, val, is_append, &cmd_env);
+                if !env_set(env, name.to_string(), expanded, result, budget) {
+                    return;
+                }
             }
         }
+        let seg: Vec<String> = seg_items.into_iter().map(|(s, _)| s).collect();
         push_command(
             result,
             budget,
@@ -2200,11 +2347,13 @@ fn process_simple_cmd(
         return;
     }
     if head0 == "unset" {
-        for arg in seg.iter().skip(1) {
-            if !arg.starts_with('-') && is_valid_ident(arg) {
-                env_remove(env, arg, budget);
+        for (arg, _) in seg_items.iter().skip(1) {
+            if !arg.starts_with('-') && is_valid_ident(arg) && !env_remove(env, arg, result, budget)
+            {
+                return;
             }
         }
+        let seg: Vec<String> = seg_items.into_iter().map(|(s, _)| s).collect();
         push_command(
             result,
             budget,
@@ -2219,13 +2368,20 @@ fn process_simple_cmd(
     }
 
     // 6. Track `cd` / `pushd` / `popd` even after prefix assignments or `command`/`builtin`.
-    if let Some(dir_cmd) = unwrap_dir_builtin(&seg) {
-        update_cwd(dir_cmd, cwd, &cmd_env, dir_stack);
+    if let Some(dir_idx) = unwrap_dir_builtin_index(&seg_items) {
+        let dir_seg: Vec<String> = seg_items[dir_idx..]
+            .iter()
+            .map(|(s, _)| s.clone())
+            .collect();
+        update_cwd(&dir_seg, cwd, &cmd_env, dir_stack, result);
+        if result.unparseable {
+            return;
+        }
         push_command(
             result,
             budget,
             ParsedCommand {
-                seg: dir_cmd.to_vec(),
+                seg: dir_seg,
                 assigns,
                 cwd: cwd.clone(),
                 env: cmd_env,
@@ -2237,8 +2393,9 @@ fn process_simple_cmd(
     // 7. Unwrap command wrappers by basename (`sudo`, `env`, `command`, `exec`, `time`, etc.).
     let mut cmd_cwd = cwd.clone();
     if !unwrap_wrappers(
-        &mut seg,
+        &mut seg_items,
         &mut assigns,
+        &mut assign_bytes,
         &mut cmd_env,
         &mut cmd_cwd,
         result,
@@ -2246,19 +2403,23 @@ fn process_simple_cmd(
     ) {
         return;
     }
-    if seg.is_empty() || result.unparseable {
+    if seg_items.is_empty() || result.unparseable {
         return;
     }
 
     // Re-check brace expansion on the unwrapped command head (e.g. `sudo {rm,-rf,/}`).
-    if brace_words.iter().any(|bw| bw == &seg[0]) {
+    if seg_items[0].1 {
         result.mark_unparseable("brace expansion in command head");
         return;
     }
 
     // Re-check `cd` / `pushd` / `popd` if revealed after unwrapping (e.g., `command -p cd /x`).
-    if matches!(seg[0].as_str(), "cd" | "pushd" | "popd") {
-        update_cwd(&seg, cwd, &cmd_env, dir_stack);
+    if matches!(seg_items[0].0.as_str(), "cd" | "pushd" | "popd") {
+        let seg: Vec<String> = seg_items.into_iter().map(|(s, _)| s).collect();
+        update_cwd(&seg, cwd, &cmd_env, dir_stack, result);
+        if result.unparseable {
+            return;
+        }
         push_command(
             result,
             budget,
@@ -2273,28 +2434,44 @@ fn process_simple_cmd(
     }
 
     // 8. Unwrap shell interpreters (`sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`).
-    let prog = path::basename(&seg[0]);
+    let prog = path::basename(&seg_items[0].0);
     if SHELL_INTERPRETERS.contains(&prog.as_str()) {
-        // Check for `-c` / `-lc` / `-xc` / `-c --` / `-euo pipefail -c` script argument.
-        if let Some(script_arg) = find_shell_c_arg(&seg) {
-            let mut sub_cwd = cmd_cwd.clone();
-            let mut sub_env = Arc::clone(&cmd_env);
-            let mut sub_stack = dir_stack.clone();
-            parse_script_into(
-                script_arg,
-                &mut sub_cwd,
-                &mut sub_env,
-                &mut sub_stack,
-                depth + 1,
-                result,
-                budget,
-            );
+        if seg_items.iter().any(|(_, has_brace)| *has_brace) {
+            result.mark_unparseable("brace expansion in shell interpreter argument");
             return;
+        }
+        let seg: Vec<String> = seg_items.into_iter().map(|(s, _)| s).collect();
+        // Check for `-c` / `-lc` / `-xc` / `-c --` / `-euo pipefail -c` / `fish -c'...'` script argument.
+        match find_shell_c_arg(&prog, &seg) {
+            Err(reason) => {
+                result.mark_unparseable(reason);
+                return;
+            }
+            Ok(Some(script_arg)) => {
+                let mut sub_cwd = cmd_cwd.clone();
+                let mut sub_env = Arc::clone(&cmd_env);
+                let mut sub_stack = dir_stack.clone();
+                parse_script_into(
+                    script_arg,
+                    &mut sub_cwd,
+                    &mut sub_env,
+                    &mut sub_stack,
+                    depth + 1,
+                    result,
+                    budget,
+                );
+                return;
+            }
+            Ok(None) => {}
         }
         // If a shell interpreter reads from a here-string (`bash <<< 'rm -rf /'`), parse the body.
         if !cmd.herestrings.is_empty() {
             for hs in &cmd.herestrings {
                 if result.unparseable {
+                    return;
+                }
+                if hs.has_dynamic_var {
+                    result.mark_unparseable("dynamic variable expansion in shell here-string");
                     return;
                 }
                 let mut sub_cwd = cmd_cwd.clone();
@@ -2343,10 +2520,26 @@ fn process_simple_cmd(
             }
             return;
         }
+        push_command(
+            result,
+            budget,
+            ParsedCommand {
+                seg,
+                assigns,
+                cwd: cmd_cwd,
+                env: cmd_env,
+            },
+        );
+        return;
     }
 
     // 9. Unwrap `eval` (including `eval -- '...'`).
-    if prog == "eval" && seg.len() > 1 {
+    if prog == "eval" && seg_items.len() > 1 {
+        if seg_items.iter().any(|(_, has_brace)| *has_brace) {
+            result.mark_unparseable("brace expansion in eval argument");
+            return;
+        }
+        let seg: Vec<String> = seg_items.into_iter().map(|(s, _)| s).collect();
         let start = if seg.get(1).map(String::as_str) == Some("--") {
             2
         } else {
@@ -2370,6 +2563,7 @@ fn process_simple_cmd(
         return;
     }
 
+    let seg: Vec<String> = seg_items.into_iter().map(|(s, _)| s).collect();
     push_command(
         result,
         budget,
@@ -2382,24 +2576,58 @@ fn process_simple_cmd(
     );
 }
 
+fn record_prefix_assign(
+    assigns: &mut BTreeMap<String, String>,
+    assign_bytes: &mut usize,
+    name: &str,
+    val: &str,
+    result: &mut ParseResult,
+) -> bool {
+    let key_exists = assigns.contains_key(name);
+    if !key_exists && assigns.len() >= MAX_PREFIX_ASSIGNS {
+        result.mark_unparseable("prefix assignment count limit exceeded");
+        return false;
+    }
+    let old_val_bytes = assigns.get(name).map_or(0, String::len);
+    let added_key_bytes = if key_exists { 0 } else { name.len() };
+    let next_bytes = assign_bytes
+        .saturating_sub(old_val_bytes)
+        .saturating_add(added_key_bytes)
+        .saturating_add(val.len());
+    if next_bytes > MAX_PREFIX_ASSIGN_BYTES {
+        result.mark_unparseable("prefix assignment byte size limit exceeded");
+        return false;
+    }
+    *assign_bytes = next_bytes;
+    assigns.insert(name.to_string(), val.to_string());
+    true
+}
+
 /// If `seg` is `cd`/`pushd`/`popd` directly or wrapped only by `command [-p] [--]` / `builtin [--]`,
-/// return the slice starting at `cd`/`pushd`/`popd`.
-fn unwrap_dir_builtin(seg: &[String]) -> Option<&[String]> {
+/// return the index starting at `cd`/`pushd`/`popd`.
+fn unwrap_dir_builtin_index(seg: &[(String, bool)]) -> Option<usize> {
     let mut idx = 0;
     while idx < seg.len() {
-        let head = path::basename(&seg[idx]);
+        if seg[idx].1 {
+            return None;
+        }
+        let head = path::basename(&seg[idx].0);
         match head.as_str() {
-            "cd" | "pushd" | "popd" => return Some(&seg[idx..]),
+            "cd" | "pushd" | "popd" => return Some(idx),
             "command" => {
                 idx += 1;
-                while idx < seg.len() && seg[idx].starts_with('-') {
-                    let flag = seg[idx].as_str();
+                while idx < seg.len() && seg[idx].0.starts_with('-') {
+                    if seg[idx].1 {
+                        return None;
+                    }
+                    let flag = seg[idx].0.as_str();
                     if flag == "--" {
                         idx += 1;
                         break;
                     }
-                    // `-v` / `-V` only query, do not execute.
-                    if flag.contains('v') || flag.contains('V') {
+                    // Only `-p` is a valid executing flag for `command`; unknown flags fall through to fail closed.
+                    let short = flag.strip_prefix('-').unwrap_or("");
+                    if short.is_empty() || !short.chars().all(|c| c == 'p') {
                         return None;
                     }
                     idx += 1;
@@ -2407,8 +2635,13 @@ fn unwrap_dir_builtin(seg: &[String]) -> Option<&[String]> {
             }
             "builtin" => {
                 idx += 1;
-                if idx < seg.len() && seg[idx] == "--" {
+                if idx < seg.len() && seg[idx].0 == "--" {
+                    if seg[idx].1 {
+                        return None;
+                    }
                     idx += 1;
+                } else if idx < seg.len() && seg[idx].0.starts_with('-') {
+                    return None;
                 }
             }
             _ => return None,
@@ -2417,11 +2650,45 @@ fn unwrap_dir_builtin(seg: &[String]) -> Option<&[String]> {
     None
 }
 
+fn set_cwd_from_target(
+    raw_target: &str,
+    cwd: &mut Option<Arc<str>>,
+    env: &Env,
+    result: &mut ParseResult,
+) {
+    match expand_path_with_limit(Some(raw_target), env, MAX_CWD_BYTES) {
+        VarExpandResult::LimitExceeded => {
+            *cwd = None;
+            result.mark_unparseable("working directory path exceeds MAX_CWD_BYTES");
+        }
+        VarExpandResult::Unknown => {
+            *cwd = None;
+        }
+        VarExpandResult::Ok(expanded) => {
+            let resolved = if path::is_abs(&expanded) {
+                path::normpath(&expanded)
+            } else if let Some(base) = cwd.as_deref() {
+                path::normpath(&path::join(base, &expanded))
+            } else {
+                *cwd = None;
+                return;
+            };
+            if resolved.len() > MAX_CWD_BYTES {
+                *cwd = None;
+                result.mark_unparseable("working directory path exceeds MAX_CWD_BYTES");
+            } else {
+                *cwd = Some(Arc::from(resolved));
+            }
+        }
+    }
+}
+
 fn update_cwd(
     seg: &[String],
-    cwd: &mut Option<String>,
+    cwd: &mut Option<Arc<str>>,
     env: &Env,
-    dir_stack: &mut Vec<Option<String>>,
+    dir_stack: &mut Vec<Option<Arc<str>>>,
+    result: &mut ParseResult,
 ) {
     let cmd = seg[0].as_str();
     match cmd {
@@ -2445,25 +2712,33 @@ fn update_cwd(
             match target {
                 None => {
                     // Bare `cd`: resolve to `HOME` (or `None` if unset/unknown/empty).
-                    let home = lookup_var("HOME", env).filter(|h| !h.is_empty());
-                    *cwd = home.map(|h| path::normpath(&h));
+                    match lookup_var("HOME", env).filter(|h| !h.is_empty()) {
+                        Some(h) if h.len() > MAX_CWD_BYTES => {
+                            *cwd = None;
+                            result.mark_unparseable("HOME working directory exceeds MAX_CWD_BYTES");
+                        }
+                        Some(h) => {
+                            let norm = path::normpath(&h);
+                            if norm.len() > MAX_CWD_BYTES {
+                                *cwd = None;
+                                result.mark_unparseable(
+                                    "HOME working directory exceeds MAX_CWD_BYTES",
+                                );
+                            } else {
+                                *cwd = Some(Arc::from(norm));
+                            }
+                        }
+                        None => {
+                            *cwd = None;
+                        }
+                    }
                 }
                 Some("-") => {
                     // `cd -` depends on runtime OLDPWD -> unknown.
                     *cwd = None;
                 }
                 Some(raw_target) => {
-                    let Some(expanded) = expand_path(Some(raw_target), env) else {
-                        *cwd = None;
-                        return;
-                    };
-                    if path::is_abs(&expanded) {
-                        *cwd = Some(path::normpath(&expanded));
-                    } else if let Some(base) = cwd.as_deref() {
-                        *cwd = Some(path::normpath(&path::join(base, &expanded)));
-                    } else {
-                        *cwd = None;
-                    }
+                    set_cwd_from_target(raw_target, cwd, env, result);
                 }
             }
         }
@@ -2474,43 +2749,78 @@ fn update_cwd(
     }
 }
 
+/// Remove and return `seg[0]`, failing closed if the consumed wrapper argument had brace expansion.
+fn take_wrapper_arg(seg: &mut Vec<(String, bool)>, result: &mut ParseResult) -> Option<String> {
+    if seg.is_empty() {
+        return None;
+    }
+    let (val, has_brace) = seg.remove(0);
+    if has_brace {
+        result.mark_unparseable("brace expansion in wrapper argument");
+        return None;
+    }
+    Some(val)
+}
+
 /// Unwrap known command wrappers by command basename.
 /// Returns `false` if unwrapping failed (e.g. unparseable wrapper args or depth limit exceeded).
 fn unwrap_wrappers(
-    seg: &mut Vec<String>,
+    seg: &mut Vec<(String, bool)>,
     assigns: &mut BTreeMap<String, String>,
+    assign_bytes: &mut usize,
     cmd_env: &mut Env,
-    cmd_cwd: &mut Option<String>,
+    cmd_cwd: &mut Option<Arc<str>>,
     result: &mut ParseResult,
     budget: &mut ParseBudget,
 ) -> bool {
     let mut iterations = 0usize;
     while !seg.is_empty() {
+        if result.unparseable {
+            return false;
+        }
         // Also strip inline `NAME=VALUE` / `NAME+=VALUE` assignments revealed after a wrapper.
-        if let Some((name, val, is_append)) = split_assignment(&seg[0]) {
+        if let Some((name, val, is_append)) = split_assignment(&seg[0].0) {
             iterations += 1;
             if iterations > MAX_WRAPPER_DEPTH {
                 result.mark_unparseable("maximum wrapper depth exceeded");
                 return false;
             }
-            let expanded = eval_assignment_value(name, val, is_append, cmd_env, budget);
-            assigns.insert(name.to_string(), val.to_string());
-            env_set(cmd_env, name.to_string(), expanded, budget);
+            if seg[0].1 {
+                result.mark_unparseable("brace expansion in wrapper assignment");
+                return false;
+            }
+            let name_owned = name.to_string();
+            let val_owned = val.to_string();
+            if !record_prefix_assign(assigns, assign_bytes, &name_owned, &val_owned, result) {
+                return false;
+            }
+            let expanded = eval_assignment_value(&name_owned, &val_owned, is_append, cmd_env);
+            if !env_set(cmd_env, name_owned, expanded, result, budget) {
+                return false;
+            }
             seg.remove(0);
             continue;
         }
 
-        let head = path::basename(&seg[0]);
+        if seg[0].1 {
+            result.mark_unparseable("brace expansion in command head");
+            return false;
+        }
+
+        let head = path::basename(&seg[0].0);
         match head.as_str() {
             "sudo" | "doas" => {
+                let is_doas = head == "doas";
                 seg.remove(0);
-                while !seg.is_empty() && seg[0].starts_with('-') {
-                    let opt = seg.remove(0);
+                while !seg.is_empty() && seg[0].0.starts_with('-') {
+                    let Some(opt) = take_wrapper_arg(seg, result) else {
+                        return false;
+                    };
                     if opt == "--" {
                         break;
                     }
-                    if sudo_opt_takes_next_arg(&opt) && !seg.is_empty() {
-                        seg.remove(0);
+                    if !parse_sudo_doas_opt(&opt, is_doas, seg, result) {
+                        return false;
                     }
                 }
             }
@@ -2523,153 +2833,224 @@ fn unwrap_wrappers(
                         result.mark_unparseable("maximum env option depth exceeded");
                         return false;
                     }
-                    let first = seg[0].clone();
-                    if first == "--" {
-                        seg.remove(0);
+                    if seg[0].0 == "--" {
+                        if take_wrapper_arg(seg, result).is_none() {
+                            return false;
+                        }
                         break;
                     }
-                    if let Some(rest) = first.strip_prefix("--split-string=") {
-                        seg.remove(0);
-                        match shlex::split(rest) {
-                            Ok(mut parts) => {
-                                parts.append(seg);
-                                *seg = parts;
-                            }
-                            Err(_) => {
-                                result.mark_unparseable("invalid env --split-string argument");
-                                return false;
-                            }
-                        }
-                        continue;
-                    }
-                    if first == "--split-string" {
-                        seg.remove(0);
-                        let Some(val) = (!seg.is_empty()).then(|| seg.remove(0)) else {
-                            break;
+                    if seg[0].0.starts_with('-') {
+                        let Some(first) = take_wrapper_arg(seg, result) else {
+                            return false;
                         };
-                        match shlex::split(&val) {
-                            Ok(mut parts) => {
-                                parts.append(seg);
-                                *seg = parts;
+                        if let Some(rest) = first.strip_prefix("--split-string=") {
+                            match shlex::split(rest) {
+                                Ok(parts) => {
+                                    let mut new_seg: Vec<(String, bool)> =
+                                        parts.into_iter().map(|s| (s, false)).collect();
+                                    new_seg.append(seg);
+                                    *seg = new_seg;
+                                }
+                                Err(_) => {
+                                    result.mark_unparseable("invalid env --split-string argument");
+                                    return false;
+                                }
                             }
-                            Err(_) => {
-                                result.mark_unparseable("invalid env --split-string argument");
+                            continue;
+                        }
+                        if first == "--split-string" {
+                            let Some(val) = take_wrapper_arg(seg, result) else {
+                                result.mark_unparseable("missing env --split-string argument");
+                                return false;
+                            };
+                            match shlex::split(&val) {
+                                Ok(parts) => {
+                                    let mut new_seg: Vec<(String, bool)> =
+                                        parts.into_iter().map(|s| (s, false)).collect();
+                                    new_seg.append(seg);
+                                    *seg = new_seg;
+                                }
+                                Err(_) => {
+                                    result.mark_unparseable("invalid env --split-string argument");
+                                    return false;
+                                }
+                            }
+                            continue;
+                        }
+                        if let Some(dir) = first.strip_prefix("--chdir=") {
+                            apply_chdir(dir, cmd_cwd, cmd_env, result);
+                            if result.unparseable {
                                 return false;
                             }
+                            continue;
                         }
-                        continue;
-                    }
-                    if let Some(dir) = first.strip_prefix("--chdir=") {
-                        seg.remove(0);
-                        apply_chdir(dir, cmd_cwd, cmd_env);
-                        continue;
-                    }
-                    if first == "--chdir" {
-                        seg.remove(0);
-                        if !seg.is_empty() {
-                            let dir = seg.remove(0);
-                            apply_chdir(&dir, cmd_cwd, cmd_env);
+                        if first == "--chdir" {
+                            let Some(dir) = take_wrapper_arg(seg, result) else {
+                                result.mark_unparseable("missing env --chdir argument");
+                                return false;
+                            };
+                            apply_chdir(&dir, cmd_cwd, cmd_env, result);
+                            if result.unparseable {
+                                return false;
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    if let Some(var) = first.strip_prefix("--unset=") {
-                        seg.remove(0);
-                        env_remove(cmd_env, var, budget);
-                        continue;
-                    }
-                    if first == "--unset" {
-                        seg.remove(0);
-                        if !seg.is_empty() {
-                            let var = seg.remove(0);
-                            env_remove(cmd_env, &var, budget);
+                        if let Some(var) = first.strip_prefix("--unset=") {
+                            if !env_remove(cmd_env, var, result, budget) {
+                                return false;
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    if first == "--argv0" {
-                        seg.remove(0);
-                        if !seg.is_empty() {
-                            seg.remove(0);
+                        if first == "--unset" {
+                            let Some(var) = take_wrapper_arg(seg, result) else {
+                                result.mark_unparseable("missing env --unset argument");
+                                return false;
+                            };
+                            if !env_remove(cmd_env, &var, result, budget) {
+                                return false;
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    if first.starts_with("--argv0=") {
-                        seg.remove(0);
-                        continue;
-                    }
-                    if first == "--ignore-environment" || first == "-" {
-                        seg.remove(0);
-                        env_clear(cmd_env, budget);
-                        continue;
-                    }
-                    if first.starts_with("--") {
-                        seg.remove(0);
-                        continue;
-                    }
-                    if let Some(short) = first.strip_prefix('-') {
-                        seg.remove(0);
-                        let mut chars = short.chars();
-                        while let Some(c) = chars.next() {
-                            match c {
-                                'i' => env_clear(cmd_env, budget),
-                                'S' => {
-                                    let rest: String = chars.as_str().to_string();
-                                    let split_src = if !rest.is_empty() {
-                                        Some(rest)
-                                    } else if !seg.is_empty() {
-                                        Some(seg.remove(0))
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(val) = split_src {
+                        if first == "--argv0" {
+                            if take_wrapper_arg(seg, result).is_none() {
+                                result.mark_unparseable("missing env --argv0 argument");
+                                return false;
+                            }
+                            continue;
+                        }
+                        if first.starts_with("--argv0=") {
+                            continue;
+                        }
+                        if first == "--ignore-environment" || first == "-" {
+                            env_clear(cmd_env, budget);
+                            continue;
+                        }
+                        if matches!(
+                            first.as_str(),
+                            "--null"
+                                | "--debug"
+                                | "--list-signal-handling"
+                                | "--block-signal"
+                                | "--default-signal"
+                                | "--ignore-signal"
+                                | "--help"
+                                | "--version"
+                        ) || first.starts_with("--block-signal=")
+                            || first.starts_with("--default-signal=")
+                            || first.starts_with("--ignore-signal=")
+                        {
+                            continue;
+                        }
+                        if first.starts_with("--") {
+                            result.mark_unparseable(format!("unknown env option '{first}'"));
+                            return false;
+                        }
+                        if let Some(short) = first.strip_prefix('-') {
+                            let mut chars = short.chars();
+                            while let Some(c) = chars.next() {
+                                match c {
+                                    'i' => env_clear(cmd_env, budget),
+                                    '0' | 'v' => {}
+                                    'S' => {
+                                        let rest: String = chars.as_str().to_string();
+                                        let split_src = if !rest.is_empty() {
+                                            Some(rest)
+                                        } else {
+                                            take_wrapper_arg(seg, result)
+                                        };
+                                        let Some(val) = split_src else {
+                                            result.mark_unparseable("missing env -S argument");
+                                            return false;
+                                        };
                                         match shlex::split(&val) {
-                                            Ok(mut parts) => {
-                                                parts.append(seg);
-                                                *seg = parts;
+                                            Ok(parts) => {
+                                                let mut new_seg: Vec<(String, bool)> =
+                                                    parts.into_iter().map(|s| (s, false)).collect();
+                                                new_seg.append(seg);
+                                                *seg = new_seg;
                                             }
                                             Err(_) => {
                                                 result.mark_unparseable("invalid env -S argument");
                                                 return false;
                                             }
                                         }
+                                        break;
                                     }
-                                    break;
-                                }
-                                'C' => {
-                                    let rest = chars.as_str();
-                                    if !rest.is_empty() {
-                                        apply_chdir(rest, cmd_cwd, cmd_env);
-                                    } else if !seg.is_empty() {
-                                        let dir = seg.remove(0);
-                                        apply_chdir(&dir, cmd_cwd, cmd_env);
+                                    'C' => {
+                                        let rest = chars.as_str();
+                                        if !rest.is_empty() {
+                                            apply_chdir(rest, cmd_cwd, cmd_env, result);
+                                        } else {
+                                            let Some(dir) = take_wrapper_arg(seg, result) else {
+                                                result.mark_unparseable("missing env -C argument");
+                                                return false;
+                                            };
+                                            apply_chdir(&dir, cmd_cwd, cmd_env, result);
+                                        }
+                                        if result.unparseable {
+                                            return false;
+                                        }
+                                        break;
                                     }
-                                    break;
-                                }
-                                'u' => {
-                                    let rest = chars.as_str();
-                                    if !rest.is_empty() {
-                                        env_remove(cmd_env, rest, budget);
-                                    } else if !seg.is_empty() {
-                                        let var = seg.remove(0);
-                                        env_remove(cmd_env, &var, budget);
+                                    'u' => {
+                                        let rest = chars.as_str();
+                                        if !rest.is_empty() {
+                                            if !env_remove(cmd_env, rest, result, budget) {
+                                                return false;
+                                            }
+                                        } else {
+                                            let Some(var) = take_wrapper_arg(seg, result) else {
+                                                result.mark_unparseable("missing env -u argument");
+                                                return false;
+                                            };
+                                            if !env_remove(cmd_env, &var, result, budget) {
+                                                return false;
+                                            }
+                                        }
+                                        break;
                                     }
-                                    break;
-                                }
-                                'a' => {
-                                    let rest = chars.as_str();
-                                    if rest.is_empty() && !seg.is_empty() {
-                                        seg.remove(0);
+                                    'a' => {
+                                        let rest = chars.as_str();
+                                        if rest.is_empty()
+                                            && take_wrapper_arg(seg, result).is_none()
+                                        {
+                                            result.mark_unparseable("missing env -a argument");
+                                            return false;
+                                        }
+                                        break;
                                     }
-                                    break;
+                                    _ => {
+                                        result.mark_unparseable(format!(
+                                            "unknown env short option '-{c}'"
+                                        ));
+                                        return false;
+                                    }
                                 }
-                                _ => {}
                             }
+                            continue;
                         }
-                        continue;
                     }
-                    if let Some((name, val, is_append)) = split_assignment(&first) {
-                        let expanded = eval_assignment_value(name, val, is_append, cmd_env, budget);
-                        assigns.insert(name.to_string(), val.to_string());
-                        env_set(cmd_env, name.to_string(), expanded, budget);
+                    if let Some((name, val, is_append)) = split_assignment(&seg[0].0) {
+                        if seg[0].1 {
+                            result.mark_unparseable("brace expansion in env assignment");
+                            return false;
+                        }
+                        let name_owned = name.to_string();
+                        let val_owned = val.to_string();
+                        if !record_prefix_assign(
+                            assigns,
+                            assign_bytes,
+                            &name_owned,
+                            &val_owned,
+                            result,
+                        ) {
+                            return false;
+                        }
+                        let expanded =
+                            eval_assignment_value(&name_owned, &val_owned, is_append, cmd_env);
+                        if !env_set(cmd_env, name_owned, expanded, result, budget) {
+                            return false;
+                        }
                         seg.remove(0);
                         continue;
                     }
@@ -2677,23 +3058,33 @@ fn unwrap_wrappers(
                 }
             }
             "command" => {
-                // If `-v` or `-V` is passed, `command` only queries the path and does not execute.
+                // Validate options first; if `-v` or `-V` is passed, `command` only queries and does not execute.
                 let mut is_query = false;
-                for arg in seg.iter().skip(1) {
+                for (arg, has_brace) in seg.iter().skip(1) {
                     if arg == "--" || !arg.starts_with('-') {
                         break;
                     }
-                    if arg.contains('v') || arg.contains('V') {
+                    if *has_brace {
+                        result.mark_unparseable("brace expansion in command option");
+                        return false;
+                    }
+                    let short = arg.strip_prefix('-').unwrap_or("");
+                    if short.is_empty() || !short.chars().all(|c| matches!(c, 'p' | 'v' | 'V')) {
+                        result.mark_unparseable(format!("unknown command option '{arg}'"));
+                        return false;
+                    }
+                    if short.contains('v') || short.contains('V') {
                         is_query = true;
-                        break;
                     }
                 }
                 if is_query {
                     return true;
                 }
                 seg.remove(0);
-                while !seg.is_empty() && seg[0].starts_with('-') {
-                    let opt = seg.remove(0);
+                while !seg.is_empty() && seg[0].0.starts_with('-') {
+                    let Some(opt) = take_wrapper_arg(seg, result) else {
+                        return false;
+                    };
                     if opt == "--" {
                         break;
                     }
@@ -2701,120 +3092,415 @@ fn unwrap_wrappers(
             }
             "exec" => {
                 seg.remove(0);
-                while !seg.is_empty() && seg[0].starts_with('-') {
-                    let opt = seg.remove(0);
+                while !seg.is_empty() && seg[0].0.starts_with('-') {
+                    let Some(opt) = take_wrapper_arg(seg, result) else {
+                        return false;
+                    };
                     if opt == "--" {
                         break;
                     }
-                    if opt == "-a" && !seg.is_empty() {
-                        seg.remove(0);
+                    if opt.starts_with("--") || opt == "-" {
+                        result.mark_unparseable(format!("unknown exec option '{opt}'"));
+                        return false;
+                    }
+                    let short = opt.strip_prefix('-').unwrap_or("");
+                    let mut chars = short.chars();
+                    while let Some(c) = chars.next() {
+                        match c {
+                            'c' | 'l' => {}
+                            'a' => {
+                                if chars.as_str().is_empty()
+                                    && take_wrapper_arg(seg, result).is_none()
+                                {
+                                    result.mark_unparseable("missing exec -a argument");
+                                    return false;
+                                }
+                                break;
+                            }
+                            _ => {
+                                result.mark_unparseable(format!("unknown exec option '-{c}'"));
+                                return false;
+                            }
+                        }
                     }
                 }
             }
             "time" => {
                 seg.remove(0);
-                while !seg.is_empty() && seg[0].starts_with('-') {
-                    let opt = seg.remove(0);
+                while !seg.is_empty() && seg[0].0.starts_with('-') {
+                    let Some(opt) = take_wrapper_arg(seg, result) else {
+                        return false;
+                    };
                     if opt == "--" {
                         break;
                     }
-                    if matches!(opt.as_str(), "-f" | "--format" | "-o" | "--output")
-                        && !seg.is_empty()
-                    {
-                        seg.remove(0);
+                    if let Some(long) = opt.strip_prefix("--") {
+                        if let Some((name, _)) = long.split_once('=') {
+                            if !matches!(name, "format" | "output") {
+                                result.mark_unparseable(format!("unknown time option '{opt}'"));
+                                return false;
+                            }
+                        } else if matches!(long, "format" | "output") {
+                            if take_wrapper_arg(seg, result).is_none() {
+                                result
+                                    .mark_unparseable(format!("missing argument for time '{opt}'"));
+                                return false;
+                            }
+                        } else if !matches!(
+                            long,
+                            "portability" | "verbose" | "append" | "quiet" | "help" | "version"
+                        ) {
+                            result.mark_unparseable(format!("unknown time option '{opt}'"));
+                            return false;
+                        }
+                        continue;
+                    }
+                    let short = opt.strip_prefix('-').unwrap_or("");
+                    if short.is_empty() {
+                        result.mark_unparseable("unknown time option '-'");
+                        return false;
+                    }
+                    let mut chars = short.chars();
+                    while let Some(c) = chars.next() {
+                        match c {
+                            'p' | 'v' | 'a' | 'q' => {}
+                            'f' | 'o' => {
+                                if chars.as_str().is_empty()
+                                    && take_wrapper_arg(seg, result).is_none()
+                                {
+                                    result
+                                        .mark_unparseable(format!("missing time '-{c}' argument"));
+                                    return false;
+                                }
+                                break;
+                            }
+                            _ => {
+                                result.mark_unparseable(format!("unknown time option '-{c}'"));
+                                return false;
+                            }
+                        }
                     }
                 }
             }
             "setsid" => {
                 seg.remove(0);
-                while !seg.is_empty() && seg[0].starts_with('-') {
-                    let opt = seg.remove(0);
+                while !seg.is_empty() && seg[0].0.starts_with('-') {
+                    let Some(opt) = take_wrapper_arg(seg, result) else {
+                        return false;
+                    };
                     if opt == "--" {
                         break;
+                    }
+                    if let Some(long) = opt.strip_prefix("--") {
+                        if !matches!(long, "ctty" | "fork" | "wait" | "help" | "version") {
+                            result.mark_unparseable(format!("unknown setsid option '{opt}'"));
+                            return false;
+                        }
+                        continue;
+                    }
+                    let short = opt.strip_prefix('-').unwrap_or("");
+                    if short.is_empty() || !short.chars().all(|c| matches!(c, 'c' | 'f' | 'w')) {
+                        result.mark_unparseable(format!("unknown setsid option '{opt}'"));
+                        return false;
                     }
                 }
             }
             "nohup" | "builtin" | "rtk" => {
                 seg.remove(0);
-                if seg.first().map(String::as_str) == Some("--") {
-                    seg.remove(0);
+                if let Some((first, _)) = seg.first() {
+                    if first == "--" {
+                        if take_wrapper_arg(seg, result).is_none() {
+                            return false;
+                        }
+                    } else if first.starts_with('-') {
+                        result.mark_unparseable(format!("unknown {head} option '{first}'"));
+                        return false;
+                    }
                 }
             }
             "nice" => {
                 seg.remove(0);
-                while !seg.is_empty() && seg[0].starts_with('-') {
-                    let opt = seg.remove(0);
+                while !seg.is_empty() && seg[0].0.starts_with('-') {
+                    let Some(opt) = take_wrapper_arg(seg, result) else {
+                        return false;
+                    };
                     if opt == "--" {
                         break;
                     }
-                    if matches!(opt.as_str(), "-n" | "--adjustment") && !seg.is_empty() {
-                        seg.remove(0);
+                    if let Some(long) = opt.strip_prefix("--") {
+                        if long == "adjustment" {
+                            if take_wrapper_arg(seg, result).is_none() {
+                                result.mark_unparseable("missing nice --adjustment argument");
+                                return false;
+                            }
+                        } else if !long.starts_with("adjustment=")
+                            && !matches!(long, "help" | "version")
+                        {
+                            result.mark_unparseable(format!("unknown nice option '{opt}'"));
+                            return false;
+                        }
+                        continue;
                     }
+                    let short = opt.strip_prefix('-').unwrap_or("");
+                    if short.is_empty() {
+                        result.mark_unparseable("unknown nice option '-'");
+                        return false;
+                    }
+                    if short.chars().all(|c| c.is_ascii_digit()) {
+                        continue;
+                    }
+                    if let Some(rest) = short.strip_prefix('n') {
+                        if rest.is_empty() && take_wrapper_arg(seg, result).is_none() {
+                            result.mark_unparseable("missing nice -n argument");
+                            return false;
+                        }
+                        continue;
+                    }
+                    result.mark_unparseable(format!("unknown nice option '{opt}'"));
+                    return false;
                 }
             }
             "timeout" => {
                 seg.remove(0);
-                while !seg.is_empty() && seg[0].starts_with('-') {
-                    let opt = seg.remove(0);
+                while !seg.is_empty() && seg[0].0.starts_with('-') {
+                    let Some(opt) = take_wrapper_arg(seg, result) else {
+                        return false;
+                    };
                     if opt == "--" {
                         break;
                     }
-                    if matches!(opt.as_str(), "-s" | "--signal" | "-k" | "--kill-after")
-                        && !seg.is_empty()
-                    {
-                        seg.remove(0);
+                    if let Some(long) = opt.strip_prefix("--") {
+                        if let Some((name, _)) = long.split_once('=') {
+                            if !matches!(name, "signal" | "kill-after") {
+                                result.mark_unparseable(format!("unknown timeout option '{opt}'"));
+                                return false;
+                            }
+                        } else if matches!(long, "signal" | "kill-after") {
+                            if take_wrapper_arg(seg, result).is_none() {
+                                result.mark_unparseable(format!(
+                                    "missing argument for timeout '{opt}'"
+                                ));
+                                return false;
+                            }
+                        } else if !matches!(
+                            long,
+                            "preserve-status"
+                                | "foreground"
+                                | "verbose"
+                                | "no-create-group"
+                                | "help"
+                                | "version"
+                        ) {
+                            result.mark_unparseable(format!("unknown timeout option '{opt}'"));
+                            return false;
+                        }
+                        continue;
+                    }
+                    let short = opt.strip_prefix('-').unwrap_or("");
+                    if short.is_empty() {
+                        result.mark_unparseable("unknown timeout option '-'");
+                        return false;
+                    }
+                    let mut chars = short.chars();
+                    while let Some(c) = chars.next() {
+                        match c {
+                            'v' => {}
+                            's' | 'k' => {
+                                if chars.as_str().is_empty()
+                                    && take_wrapper_arg(seg, result).is_none()
+                                {
+                                    result.mark_unparseable(format!(
+                                        "missing timeout '-{c}' argument"
+                                    ));
+                                    return false;
+                                }
+                                break;
+                            }
+                            _ => {
+                                result.mark_unparseable(format!("unknown timeout option '-{c}'"));
+                                return false;
+                            }
+                        }
                     }
                 }
-                // Consume the required duration positional argument.
-                if !seg.is_empty() && is_timeout_duration(&seg[0]) {
-                    seg.remove(0);
+                // Consume the required duration positional argument; fail closed if missing or invalid.
+                let Some(dur) = take_wrapper_arg(seg, result) else {
+                    result.mark_unparseable("missing timeout duration");
+                    return false;
+                };
+                if !is_timeout_duration(&dur) {
+                    result.mark_unparseable(format!("invalid timeout duration '{dur}'"));
+                    return false;
                 }
             }
             "stdbuf" => {
                 seg.remove(0);
-                while !seg.is_empty() && seg[0].starts_with('-') {
-                    let opt = seg.remove(0);
+                while !seg.is_empty() && seg[0].0.starts_with('-') {
+                    let Some(opt) = take_wrapper_arg(seg, result) else {
+                        return false;
+                    };
                     if opt == "--" {
                         break;
                     }
-                    if matches!(
-                        opt.as_str(),
-                        "-i" | "-o" | "-e" | "--input" | "--output" | "--error"
-                    ) && !seg.is_empty()
-                    {
-                        seg.remove(0);
+                    if let Some(long) = opt.strip_prefix("--") {
+                        if let Some((name, _)) = long.split_once('=') {
+                            if !matches!(name, "input" | "output" | "error") {
+                                result.mark_unparseable(format!("unknown stdbuf option '{opt}'"));
+                                return false;
+                            }
+                        } else if matches!(long, "input" | "output" | "error") {
+                            if take_wrapper_arg(seg, result).is_none() {
+                                result.mark_unparseable(format!(
+                                    "missing argument for stdbuf '{opt}'"
+                                ));
+                                return false;
+                            }
+                        } else if !matches!(long, "help" | "version") {
+                            result.mark_unparseable(format!("unknown stdbuf option '{opt}'"));
+                            return false;
+                        }
+                        continue;
+                    }
+                    let short = opt.strip_prefix('-').unwrap_or("");
+                    if short.is_empty() {
+                        result.mark_unparseable("unknown stdbuf option '-'");
+                        return false;
+                    }
+                    let mut chars = short.chars();
+                    if let Some(c) = chars.next() {
+                        match c {
+                            'i' | 'o' | 'e' => {
+                                if chars.as_str().is_empty()
+                                    && take_wrapper_arg(seg, result).is_none()
+                                {
+                                    result.mark_unparseable(format!(
+                                        "missing stdbuf '-{c}' argument"
+                                    ));
+                                    return false;
+                                }
+                            }
+                            _ => {
+                                result.mark_unparseable(format!("unknown stdbuf option '-{c}'"));
+                                return false;
+                            }
+                        }
                     }
                 }
             }
             "ionice" => {
                 seg.remove(0);
-                while !seg.is_empty() && seg[0].starts_with('-') {
-                    let opt = seg.remove(0);
+                while !seg.is_empty() && seg[0].0.starts_with('-') {
+                    let Some(opt) = take_wrapper_arg(seg, result) else {
+                        return false;
+                    };
                     if opt == "--" {
                         break;
                     }
-                    if matches!(opt.as_str(), "-c" | "-n" | "--class" | "--classdata")
-                        && !seg.is_empty()
-                    {
-                        seg.remove(0);
+                    if let Some(long) = opt.strip_prefix("--") {
+                        if let Some((name, _)) = long.split_once('=') {
+                            if !matches!(name, "class" | "classdata") {
+                                result.mark_unparseable(format!("unknown ionice option '{opt}'"));
+                                return false;
+                            }
+                        } else if matches!(long, "class" | "classdata") {
+                            if take_wrapper_arg(seg, result).is_none() {
+                                result.mark_unparseable(format!(
+                                    "missing argument for ionice '{opt}'"
+                                ));
+                                return false;
+                            }
+                        } else if !matches!(long, "ignore" | "help" | "version") {
+                            result.mark_unparseable(format!("unknown ionice option '{opt}'"));
+                            return false;
+                        }
+                        continue;
+                    }
+                    let short = opt.strip_prefix('-').unwrap_or("");
+                    if short.is_empty() {
+                        result.mark_unparseable("unknown ionice option '-'");
+                        return false;
+                    }
+                    let mut chars = short.chars();
+                    while let Some(c) = chars.next() {
+                        match c {
+                            't' => {}
+                            'c' | 'n' => {
+                                if chars.as_str().is_empty()
+                                    && take_wrapper_arg(seg, result).is_none()
+                                {
+                                    result.mark_unparseable(format!(
+                                        "missing ionice '-{c}' argument"
+                                    ));
+                                    return false;
+                                }
+                                break;
+                            }
+                            _ => {
+                                result.mark_unparseable(format!("unknown ionice option '-{c}'"));
+                                return false;
+                            }
+                        }
                     }
                 }
             }
             "chrt" => {
                 seg.remove(0);
                 let mut has_pid = false;
-                while !seg.is_empty() && seg[0].starts_with('-') {
-                    let opt = seg.remove(0);
+                while !seg.is_empty() && seg[0].0.starts_with('-') {
+                    let Some(opt) = take_wrapper_arg(seg, result) else {
+                        return false;
+                    };
                     if opt == "--" {
                         break;
                     }
-                    if matches!(opt.as_str(), "-p" | "--pid") {
-                        has_pid = true;
+                    if let Some(long) = opt.strip_prefix("--") {
+                        if long == "pid" {
+                            has_pid = true;
+                        } else if !matches!(
+                            long,
+                            "batch"
+                                | "deadline"
+                                | "fifo"
+                                | "idle"
+                                | "other"
+                                | "rr"
+                                | "reset-on-fork"
+                                | "verbose"
+                                | "all-tasks"
+                                | "help"
+                                | "version"
+                        ) {
+                            result.mark_unparseable(format!("unknown chrt option '{opt}'"));
+                            return false;
+                        }
+                        continue;
+                    }
+                    let short = opt.strip_prefix('-').unwrap_or("");
+                    if short.is_empty() {
+                        result.mark_unparseable("unknown chrt option '-'");
+                        return false;
+                    }
+                    for c in short.chars() {
+                        match c {
+                            'p' => has_pid = true,
+                            'b' | 'd' | 'f' | 'i' | 'o' | 'r' | 'R' | 'v' | 'a' => {}
+                            _ => {
+                                result.mark_unparseable(format!("unknown chrt option '-{c}'"));
+                                return false;
+                            }
+                        }
                     }
                 }
                 // Consume positional priority integer if not operating on a PID.
-                if !has_pid && !seg.is_empty() && seg[0].chars().all(|c| c.is_ascii_digit()) {
-                    seg.remove(0);
+                if !has_pid {
+                    let Some(prio) = take_wrapper_arg(seg, result) else {
+                        result.mark_unparseable("missing chrt priority");
+                        return false;
+                    };
+                    if prio.is_empty() || !prio.chars().all(|c| c.is_ascii_digit()) {
+                        result.mark_unparseable(format!("invalid chrt priority '{prio}'"));
+                        return false;
+                    }
                 }
             }
             kw if SHELL_KEYWORDS.contains(&kw) => {
@@ -2831,28 +3517,45 @@ fn unwrap_wrappers(
     true
 }
 
-fn apply_chdir(dir: &str, cmd_cwd: &mut Option<String>, cmd_env: &Env) {
-    let Some(expanded) = expand_path(Some(dir), cmd_env) else {
-        *cmd_cwd = None;
-        return;
-    };
-    if path::is_abs(&expanded) {
-        *cmd_cwd = Some(path::normpath(&expanded));
-    } else if let Some(base) = cmd_cwd.as_deref() {
-        *cmd_cwd = Some(path::normpath(&path::join(base, &expanded)));
-    } else {
-        *cmd_cwd = None;
-    }
+fn apply_chdir(dir: &str, cmd_cwd: &mut Option<Arc<str>>, cmd_env: &Env, result: &mut ParseResult) {
+    set_cwd_from_target(dir, cmd_cwd, cmd_env, result);
 }
 
-/// Return `true` if a `sudo`/`doas` option consumes the *following* argv element.
-/// Attached short options (`-uroot`) and `=` long options (`--user=root`) return `false`.
-fn sudo_opt_takes_next_arg(opt: &str) -> bool {
+/// Validate and consume one `sudo`/`doas` option token (and its following arg if needed).
+/// Marks `result` unparseable and returns `false` on unknown options or missing arguments.
+fn parse_sudo_doas_opt(
+    opt: &str,
+    is_doas: bool,
+    seg: &mut Vec<(String, bool)>,
+    result: &mut ParseResult,
+) -> bool {
     if let Some(long) = opt.strip_prefix("--") {
-        if long.contains('=') {
+        if is_doas {
+            result.mark_unparseable(format!("unknown doas option '{opt}'"));
             return false;
         }
-        return matches!(
+        if let Some((name, _)) = long.split_once('=') {
+            if matches!(
+                name,
+                "user"
+                    | "group"
+                    | "close-from"
+                    | "chdir"
+                    | "host"
+                    | "prompt"
+                    | "chroot"
+                    | "command-timeout"
+                    | "other-user"
+                    | "role"
+                    | "type"
+                    | "preserve-env"
+            ) {
+                return true;
+            }
+            result.mark_unparseable(format!("unknown sudo option '{opt}'"));
+            return false;
+        }
+        if matches!(
             long,
             "user"
                 | "group"
@@ -2865,37 +3568,125 @@ fn sudo_opt_takes_next_arg(opt: &str) -> bool {
                 | "other-user"
                 | "role"
                 | "type"
-        );
-    }
-    // Short options: only consume the next arg if the *last* flag char takes a value
-    // AND no value was attached after it (e.g. `-u` or `-Eu` -> true; `-uroot` -> false).
-    if let Some(short) = opt.strip_prefix('-') {
-        let chars: Vec<char> = short.chars().collect();
-        if chars.is_empty() {
-            return false;
-        }
-        // If any earlier char in the cluster is a value-taking flag, the rest of the token is its attached value.
-        for &c in &chars[..chars.len() - 1] {
-            if matches!(
-                c,
-                'u' | 'g' | 'C' | 'D' | 'h' | 'p' | 'R' | 'T' | 'U' | 'r' | 't'
-            ) {
+        ) {
+            if take_wrapper_arg(seg, result).is_none() {
+                result.mark_unparseable(format!("missing argument for sudo '{opt}'"));
                 return false;
             }
+            return true;
         }
-        return matches!(
-            chars[chars.len() - 1],
-            'u' | 'g' | 'C' | 'D' | 'h' | 'p' | 'R' | 'T' | 'U' | 'r' | 't'
-        );
+        if matches!(
+            long,
+            "askpass"
+                | "background"
+                | "bell"
+                | "preserve-env"
+                | "set-home"
+                | "login"
+                | "non-interactive"
+                | "preserve-groups"
+                | "shell"
+                | "stdin"
+                | "reset-timestamp"
+                | "remove-timestamp"
+                | "validate"
+                | "list"
+                | "edit"
+                | "help"
+                | "version"
+        ) {
+            return true;
+        }
+        result.mark_unparseable(format!("unknown sudo option '{opt}'"));
+        return false;
     }
-    false
+
+    let short = opt.strip_prefix('-').unwrap_or("");
+    if short.is_empty() {
+        result.mark_unparseable("unknown sudo/doas option '-'");
+        return false;
+    }
+    let mut chars = short.chars();
+    while let Some(c) = chars.next() {
+        if is_doas {
+            match c {
+                'n' | 's' | 'L' => {}
+                'u' | 'C' | 'a' => {
+                    if chars.as_str().is_empty() && take_wrapper_arg(seg, result).is_none() {
+                        result.mark_unparseable(format!("missing doas '-{c}' argument"));
+                        return false;
+                    }
+                    break;
+                }
+                _ => {
+                    result.mark_unparseable(format!("unknown doas option '-{c}'"));
+                    return false;
+                }
+            }
+        } else {
+            match c {
+                'A' | 'b' | 'B' | 'E' | 'H' | 'i' | 'k' | 'K' | 'l' | 'n' | 'P' | 's' | 'S'
+                | 'v' | 'V' | 'e' | 'L' => {}
+                'u' | 'g' | 'C' | 'D' | 'h' | 'p' | 'R' | 'T' | 'U' | 'r' | 't' => {
+                    if chars.as_str().is_empty() && take_wrapper_arg(seg, result).is_none() {
+                        result.mark_unparseable(format!("missing sudo '-{c}' argument"));
+                        return false;
+                    }
+                    break;
+                }
+                _ => {
+                    result.mark_unparseable(format!("unknown sudo option '-{c}'"));
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
+/// Strictly validate GNU/POSIX `timeout` duration: decimal or scientific positive float
+/// with optional `s`/`m`/`h`/`d` suffix (rejects hex like `0x10`, `inf`, `nan`, negatives).
 fn is_timeout_duration(s: &str) -> bool {
     let trimmed = s
         .strip_suffix(|c| matches!(c, 's' | 'm' | 'h' | 'd'))
         .unwrap_or(s);
-    if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_ascii_digit()) {
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    if bytes[i] == b'+' {
+        i += 1;
+    }
+    let mut has_digits = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_digits = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_digits = true;
+            i += 1;
+        }
+    }
+    if !has_digits {
+        return false;
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    if i != bytes.len() {
         return false;
     }
     trimmed
@@ -2903,7 +3694,7 @@ fn is_timeout_duration(s: &str) -> bool {
         .is_ok_and(|v| v.is_finite() && v >= 0.0)
 }
 
-fn find_shell_c_arg(seg: &[String]) -> Option<&str> {
+fn find_shell_c_arg<'a>(prog: &str, seg: &'a [String]) -> Result<Option<&'a str>, String> {
     let mut i = 1;
     let mut has_c = false;
     while i < seg.len() {
@@ -2913,37 +3704,87 @@ fn find_shell_c_arg(seg: &[String]) -> Option<&str> {
             break;
         }
         if arg == "--command" {
-            return seg.get(i + 1).map(String::as_str);
+            let script = seg
+                .get(i + 1)
+                .map(String::as_str)
+                .ok_or_else(|| "missing shell --command argument".to_string())?;
+            return Ok(Some(script));
         }
         if let Some(val) = arg.strip_prefix("--command=") {
-            return Some(val);
+            return Ok(Some(val));
         }
-        if arg.starts_with("--") {
-            if matches!(arg, "--rcfile" | "--init-file") {
+        if let Some(long) = arg.strip_prefix("--") {
+            if matches!(long, "rcfile" | "init-file") {
+                if i + 1 >= seg.len() {
+                    return Err(format!("missing argument for shell option '{arg}'"));
+                }
                 i += 2;
-            } else {
+                continue;
+            }
+            if long.starts_with("rcfile=") || long.starts_with("init-file=") {
                 i += 1;
+                continue;
             }
-            continue;
+            if matches!(
+                long,
+                "login"
+                    | "norc"
+                    | "noprofile"
+                    | "posix"
+                    | "restricted"
+                    | "verbose"
+                    | "interactive"
+                    | "private"
+                    | "no-config"
+                    | "debug"
+                    | "no-execute"
+                    | "help"
+                    | "version"
+            ) {
+                i += 1;
+                continue;
+            }
+            return Err(format!("unknown shell option '{arg}'"));
         }
-        if let Some(short) = arg.strip_prefix('-').or_else(|| arg.strip_prefix('+'))
-            && !short.is_empty()
-            && short.chars().all(|c| c.is_ascii_alphabetic())
+        if prog == "fish"
+            && let Some(attached) = arg.strip_prefix("-c")
+            && !attached.is_empty()
         {
-            let is_minus = arg.starts_with('-');
-            if is_minus && short.contains('c') {
-                has_c = true;
+            return Ok(Some(attached));
+        }
+        if let Some(short) = arg.strip_prefix('-').or_else(|| arg.strip_prefix('+')) {
+            if short.is_empty() || !short.chars().all(|c| c.is_ascii_alphabetic()) {
+                return Err(format!("unknown shell option '{arg}'"));
             }
-            let takes_opt_arg = short.chars().any(|c| c == 'o' || c == 'O');
-            i += if takes_opt_arg { 2 } else { 1 };
+            let is_minus = arg.starts_with('-');
+            let mut opt_args = 0usize;
+            for c in short.chars() {
+                match c {
+                    'c' if is_minus => has_c = true,
+                    'o' | 'O' => opt_args += 1,
+                    'a' | 'b' | 'e' | 'f' | 'h' | 'i' | 'k' | 'l' | 'm' | 'n' | 'p' | 'r' | 's'
+                    | 't' | 'u' | 'v' | 'x' | 'B' | 'C' | 'E' | 'H' | 'L' | 'N' | 'P' | 'T' => {}
+                    _ => {
+                        return Err(format!("unknown shell option '{arg}'"));
+                    }
+                }
+            }
+            i += 1 + opt_args;
+            if i > seg.len() {
+                return Err(format!("missing option argument for shell '{arg}'"));
+            }
             continue;
         }
         break;
     }
     if has_c {
-        seg.get(i).map(String::as_str)
+        let script = seg
+            .get(i)
+            .map(String::as_str)
+            .ok_or_else(|| "missing shell -c script argument".to_string())?;
+        Ok(Some(script))
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -3159,7 +4000,8 @@ mod tests {
 
     #[test]
     fn test_h2b_env_memory_limit_1000_repeats() {
-        // 1,000 repeats of `Cn=$B;x;` with a 64 KiB `B` must stay bounded in memory and fast.
+        // 1,000 repeats of `Cn=$B;x;` with a 64 KiB `B` must fail closed immediately once
+        // env caps are exceeded, stay bounded in memory, and run fast.
         let big = "a".repeat(MAX_VAR_EXPAND_BYTES);
         let mut script = format!("B={big};");
         for i in 0..1000 {
@@ -3172,7 +4014,12 @@ mod tests {
             "1000-repeat env test took too long: {:?}",
             start.elapsed()
         );
-        assert_eq!(res.commands.len(), 1000);
+        assert!(res.unparseable, "exceeding env byte cap must fail closed");
+        assert!(
+            res.commands.len() < 1000,
+            "parser must stop immediately once env cap is exceeded, got {}",
+            res.commands.len()
+        );
         // Count unique Arc<EnvMap> pointers and sum their byte sizes to prove memory is bounded.
         let mut seen = std::collections::HashSet::new();
         let mut unique_bytes = 0usize;
@@ -3288,5 +4135,253 @@ mod tests {
             res.unparseable,
             "exceeding max wrapper depth must set unparseable"
         );
+    }
+
+    #[test]
+    fn test_sec_h1_unquoted_cr_fails_closed() {
+        for cmd in [
+            "echo \r#; rm -rf /",
+            "cat <<EOF\r\nhello\nEOF",
+            "echo foo\rbar",
+            "echo $(echo \r)",
+        ] {
+            let res = parse_commands(cmd, Some("/"), None);
+            assert!(
+                res.unparseable,
+                "unquoted CR must fail closed for {cmd:?}, got {res:?}"
+            );
+        }
+        // Quoted CR remains allowed.
+        let res = parse_commands("echo 'a\rb' \"c\rd\"; rm -rf /", Some("/"), None);
+        assert!(!res.unparseable, "reason: {:?}", res.unparseable_reason);
+        assert_eq!(cmd_names(&res), vec!["echo", "rm"]);
+    }
+
+    #[test]
+    fn test_sec_h2_comment_after_rparen_arith_and_redir() {
+        // `(true)#'\nrm -rf /\n#'` must treat `#'` as a comment and extract `rm`.
+        let res = parse_commands("(true)#'\nrm -rf /\n#'", Some("/"), None);
+        assert!(!res.unparseable, "reason: {:?}", res.unparseable_reason);
+        assert_eq!(cmd_names(&res), vec!["true", "rm"]);
+
+        // `((1))#'\nrm -rf /\n#'`
+        let res = parse_commands("((1))#'\nrm -rf /\n#'", Some("/"), None);
+        assert!(!res.unparseable, "reason: {:?}", res.unparseable_reason);
+        assert_eq!(cmd_names(&res), vec!["rm"]);
+
+        // Redirection `>&-#'\nrm -rf /\n#'`
+        let res = parse_commands("echo ok >&-#'\nrm -rf /\n#'", Some("/"), None);
+        assert!(!res.unparseable, "reason: {:?}", res.unparseable_reason);
+        assert_eq!(cmd_names(&res), vec!["echo", "rm"]);
+
+        // Process substitution `)` still clears `at_word_start`: `#` is NOT a comment.
+        let res = parse_commands("echo <(true)#; rm -rf /", Some("/"), None);
+        assert!(!res.unparseable, "reason: {:?}", res.unparseable_reason);
+        assert!(cmd_names(&res).contains(&"rm"));
+    }
+
+    #[test]
+    fn test_sec_h3_env_caps_fail_closed() {
+        // Exceeding MAX_ENV_VARS fails closed immediately.
+        let mut many_vars = String::new();
+        for i in 0..=(MAX_ENV_VARS + 5) {
+            many_vars.push_str(&format!("V{i}=1;"));
+        }
+        many_vars.push_str("echo trailing");
+        let res = parse_commands(&many_vars, Some("/"), None);
+        assert!(res.unparseable, "exceeding MAX_ENV_VARS must fail closed");
+        assert!(
+            !cmd_names(&res).contains(&"echo"),
+            "must stop immediately on env var cap"
+        );
+
+        // Exceeding MAX_TOTAL_ENV_BYTES fails closed immediately.
+        let chunk = "x".repeat(MAX_VAR_EXPAND_BYTES);
+        let mut big_env = String::new();
+        for i in 0..6 {
+            big_env.push_str(&format!("B{i}={chunk};"));
+        }
+        big_env.push_str("echo trailing");
+        let res = parse_commands(&big_env, Some("/"), None);
+        assert!(
+            res.unparseable,
+            "exceeding MAX_TOTAL_ENV_BYTES must fail closed"
+        );
+        assert!(!cmd_names(&res).contains(&"echo"));
+
+        // Exceeding MAX_ENV_SNAPSHOT_BYTES fails closed immediately.
+        let med = "y".repeat(32_768);
+        let mut snap = format!("M={med};");
+        for i in 0..200 {
+            snap.push_str(&format!("X={i};echo ok;"));
+        }
+        let res = parse_commands(&snap, Some("/"), None);
+        assert!(
+            res.unparseable,
+            "exceeding MAX_ENV_SNAPSHOT_BYTES must fail closed"
+        );
+        assert!(res.commands.len() < 200);
+    }
+
+    #[test]
+    fn test_sec_h4_cwd_cap_and_arc_str() {
+        // 1,000 repeats of `cd $B` with 64 KiB `B` must fail closed immediately without allocating >4 KiB cwd.
+        let big = format!("/{}", "a".repeat(MAX_VAR_EXPAND_BYTES - 1));
+        let mut script = format!("B={big};");
+        for _ in 0..1000 {
+            script.push_str("cd $B;");
+        }
+        let start = std::time::Instant::now();
+        let res = parse_commands(&script, Some("/"), None);
+        assert!(res.unparseable, "oversized cwd must fail closed");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "1000-repeat cd $B took too long: {:?}",
+            start.elapsed()
+        );
+        assert!(
+            res.commands.len() <= 1,
+            "must stop immediately on oversized cwd"
+        );
+
+        // Repeated commands share Arc<str> cwd in O(1).
+        let res = parse_commands("cd /workspace/app; echo a; echo b", Some("/"), None);
+        assert!(!res.unparseable);
+        let c1 = res.commands[1].cwd.as_ref().unwrap();
+        let c2 = res.commands[2].cwd.as_ref().unwrap();
+        assert!(Arc::ptr_eq(c1, c2));
+    }
+
+    #[test]
+    fn test_sec_h5_unquoted_heredoc_backslash_continuation() {
+        let res = parse_commands("cat <<EOF\nEO\\\nF\nrm -rf /\nEOF", Some("/"), None);
+        assert!(
+            res.unparseable,
+            "backslash line continuation in unquoted heredoc must fail closed"
+        );
+
+        // Quoted heredoc allows literal trailing backslash.
+        let res_q = parse_commands("cat <<'EOF'\nEO\\\nF\nEOF", Some("/"), None);
+        assert!(!res_q.unparseable, "reason: {:?}", res_q.unparseable_reason);
+    }
+
+    #[test]
+    fn test_sec_h6_dquote_param_expand_single_quote_literal() {
+        let res = parse_commands("echo \"${x:-'}\"; rm -rf /; echo \"'}\"", Some("/"), None);
+        assert!(!res.unparseable, "reason: {:?}", res.unparseable_reason);
+        assert_eq!(cmd_names(&res), vec!["echo", "rm", "echo"]);
+    }
+
+    #[test]
+    fn test_sec_h7_ansi_c_nul_and_locale_string() {
+        for cmd in [
+            "$'rm\\x00z' -rf /",
+            "$'rm\\0z' -rf /",
+            "$'rm\\000z' -rf /",
+            "$'rm\\u0000z' -rf /",
+            "$'rm\\c@z' -rf /",
+        ] {
+            let res = parse_commands(cmd, Some("/"), None);
+            assert!(
+                res.unparseable,
+                "ANSI-C NUL byte must fail closed for {cmd:?}"
+            );
+        }
+
+        // Locale string `$"rm" -rf /` must extract `rm`, NOT `$rm`.
+        let res = parse_commands("$\"rm\" -rf /", Some("/"), None);
+        assert!(!res.unparseable, "reason: {:?}", res.unparseable_reason);
+        assert_eq!(cmd_names(&res), vec!["rm"]);
+        assert_eq!(res.commands[0].seg, vec!["rm", "-rf", "/"]);
+    }
+
+    #[test]
+    fn test_sec_h8_wrappers_fail_closed_unknown_opts_duration_braces() {
+        let fail_cases = [
+            "env --split='rm -rf /'",
+            "env -Z rm -rf /",
+            "sudo --unknown-flag rm -rf /",
+            "sudo -Z rm -rf /",
+            "timeout 0x10 rm -rf /",
+            "timeout inf rm -rf /",
+            "timeout --bogus 10 rm -rf /",
+            "command -x rm -rf /",
+            "exec --unknown rm -rf /",
+            "setsid --unknown rm -rf /",
+            "time --unknown rm -rf /",
+            "nohup --unknown rm -rf /",
+            "nice --unknown rm -rf /",
+            "stdbuf --unknown rm -rf /",
+            "ionice --unknown rm -rf /",
+            "chrt --unknown 50 rm -rf /",
+            "chrt -f notanumber rm -rf /",
+            "bash --unknown -c 'rm -rf /'",
+            "bash -z -c 'rm -rf /'",
+            "sudo -u {root,rm} -rf /",
+            "bash {-c,'rm -rf /'}",
+        ];
+        for cmd in fail_cases {
+            let res = parse_commands(cmd, Some("/"), None);
+            assert!(
+                res.unparseable,
+                "wrapper/shell case must fail closed: {cmd:?}, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_sec_medium_fixes() {
+        // M1: `fish -c'rm -rf /'` and `bash -oo pipefail errexit -c 'rm -rf /'`
+        for cmd in [
+            "fish -c'rm -rf /'",
+            "bash -oo pipefail errexit -c 'rm -rf /'",
+        ] {
+            let res = parse_commands(cmd, Some("/"), None);
+            assert!(!res.unparseable, "{cmd}: {:?}", res.unparseable_reason);
+            assert_eq!(cmd_names(&res), vec!["rm"], "{cmd}");
+        }
+
+        // M2: prefix assignment count and byte caps
+        let mut many_prefix = String::new();
+        for i in 0..=(MAX_PREFIX_ASSIGNS + 2) {
+            many_prefix.push_str(&format!("A{i}=1 "));
+        }
+        many_prefix.push_str("echo hi");
+        let res = parse_commands(&many_prefix, Some("/"), None);
+        assert!(
+            res.unparseable,
+            "exceeding MAX_PREFIX_ASSIGNS must fail closed"
+        );
+
+        let big_prefix = format!("A={} echo hi", "x".repeat(MAX_PREFIX_ASSIGN_BYTES + 16));
+        let res = parse_commands(&big_prefix, Some("/"), None);
+        assert!(
+            res.unparseable,
+            "exceeding MAX_PREFIX_ASSIGN_BYTES must fail closed"
+        );
+
+        // M3: thousands of `(` hit MAX_PARSE_STEPS immediately in O(budget) time.
+        let parens = "(".repeat(5000);
+        let start = std::time::Instant::now();
+        let res = parse_commands(&parens, Some("/"), None);
+        assert!(res.unparseable);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(250),
+            "(( lookahead took too long: {:?}",
+            start.elapsed()
+        );
+
+        // M4: dynamic here-string to shell interpreter fails closed.
+        for cmd in ["bash <<< \"$X\"", "bash <<< $X", "sh <<< \"echo ${Y}\""] {
+            let res = parse_commands(cmd, Some("/"), None);
+            assert!(
+                res.unparseable,
+                "dynamic shell here-string must fail closed: {cmd:?}"
+            );
+        }
+        // Single-quoted here-string with `$X` is literal to outer shell -> parseable.
+        let res = parse_commands("bash <<< 'echo $X'", Some("/"), None);
+        assert!(!res.unparseable, "reason: {:?}", res.unparseable_reason);
+        assert_eq!(cmd_names(&res), vec!["echo"]);
     }
 }
