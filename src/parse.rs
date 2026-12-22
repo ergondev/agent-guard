@@ -689,6 +689,9 @@ impl<'a, 'b> Lexer<'a, 'b> {
                     if p + 1 >= self.bytes.len() {
                         return Err("trailing backslash in arithmetic command".into());
                     }
+                    if self.bytes[p + 1] == b'\n' {
+                        return Err("line continuation inside arithmetic command".into());
+                    }
                     p += 2;
                 }
                 b'\'' | b'"' => {
@@ -795,6 +798,11 @@ impl<'a, 'b> Lexer<'a, 'b> {
                                 unquoted.push('\\');
                             }
                             unquoted.push(esc);
+                        } else if db == b'$'
+                            && self.peek_at(1) == Some(b'\\')
+                            && self.peek_at(2) == Some(b'\n')
+                        {
+                            return Err("line continuation after '$' in double quotes".into());
                         } else if db == b'$' && self.peek_at(1) == Some(b'(') {
                             let (next_p, body) = scan_dollar_paren_full(
                                 self.src,
@@ -949,6 +957,9 @@ impl<'a, 'b> Lexer<'a, 'b> {
                         return Err("unclosed ANSI-C quote".into());
                     }
                     self.pos += 1;
+                }
+                b'$' if self.peek_at(1) == Some(b'\\') && self.peek_at(2) == Some(b'\n') => {
+                    return Err("line continuation after '$'".into());
                 }
                 b'$' if self.peek_at(1) == Some(b'"') => {
                     // Locale-translated double-quoted string `$"..."`: treat as `"..."`.
@@ -1132,6 +1143,9 @@ fn scan_arith_expand(
                 if p + 1 >= bytes.len() {
                     return Err("trailing backslash in arithmetic expansion".into());
                 }
+                if bytes[p + 1] == b'\n' {
+                    return Err("line continuation inside arithmetic expansion".into());
+                }
                 p += 2;
             }
             b'\'' | b'"' => {
@@ -1196,17 +1210,10 @@ fn scan_cmd_subst_body(
                     return Err("trailing backslash inside command substitution".into());
                 }
                 if bytes[p + 1] == b'\n' {
-                    // Line continuation `\<LF>` does not break word-start state; fail closed if followed by `#`.
-                    p += 2;
-                    if bytes.get(p) == Some(&b'#') {
-                        return Err(
-                            "line continuation before comment inside command substitution".into(),
-                        );
-                    }
-                } else {
-                    p += 2;
-                    at_word_start = false;
+                    return Err("line continuation inside command substitution".into());
                 }
+                p += 2;
+                at_word_start = false;
             }
             b'#' if at_word_start => {
                 while p < bytes.len() && bytes[p] != b'\n' {
@@ -1243,6 +1250,9 @@ fn scan_cmd_subst_body(
                 p += 1;
                 while p < bytes.len() && bytes[p] != b'"' {
                     if bytes[p] == b'\\' {
+                        if bytes.get(p + 1) == Some(&b'\n') {
+                            return Err("line continuation inside command substitution".into());
+                        }
                         p += 2;
                     } else if bytes[p] == b'$' && bytes.get(p + 1) == Some(&b'(') {
                         let (next_p, _) = scan_dollar_paren_full(src, p, depth + 1, budget)?;
@@ -1317,12 +1327,23 @@ fn scan_cmd_subst_body(
     Err("unclosed '$(' command substitution".into())
 }
 
+fn is_safe_param_literal(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'_' | b'.' | b'/' | b':' | b',' | b'+' | b'@' | b'%' | b'=' | b'-'
+        )
+}
+
 /// Scan `${ ... }` starting right after `${`.
-/// Allows only simple parameter expansion forms (no quotes, backslashes, nested `{`, `$(`, or `` ` ``).
+/// Allows only strict simple parameter expansion forms: optional `#` prefix,
+/// valid identifier/digits/special (`@`, `*`, `?`, `#`, `$`, `!`, `-`), and
+/// optional simple operator (`:-`, `:=`, `:+`, `:?`, `-`, `=`, `+`, `?`)
+/// followed only by safe literal characters (`[A-Za-z0-9_./:,+@%=-]`).
 fn scan_param_expand_slice(
     src: &str,
     start: usize,
-    in_dquote: bool,
+    _in_dquote: bool,
     depth: usize,
     budget: &mut ParseBudget,
 ) -> Result<usize, String> {
@@ -1332,32 +1353,67 @@ fn scan_param_expand_slice(
     }
     let bytes = src.as_bytes();
     let mut p = start;
+    if p >= bytes.len() {
+        return Err("unclosed '${...}' parameter expansion".into());
+    }
+
+    // Optional `#` length prefix (unless `#` itself is the special parameter `${#}` or `${#:-...}`).
+    if bytes[p] == b'#'
+        && !matches!(
+            bytes.get(p + 1),
+            Some(b'}' | b':' | b'-' | b'=' | b'+' | b'?')
+        )
+    {
+        p += 1;
+        if p >= bytes.len() {
+            return Err("unclosed '${...}' parameter expansion".into());
+        }
+    }
+
+    // Parameter name: identifier, positional digits, or single special parameter.
+    let first = bytes[p];
+    if first.is_ascii_alphabetic() || first == b'_' {
+        p += 1;
+        while p < bytes.len() && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_') {
+            p += 1;
+        }
+    } else if first.is_ascii_digit() {
+        p += 1;
+        while p < bytes.len() && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+    } else if matches!(first, b'@' | b'*' | b'?' | b'#' | b'$' | b'!' | b'-') {
+        p += 1;
+    } else {
+        return Err("disallowed parameter name inside '${...}' parameter expansion".into());
+    }
+
+    if p >= bytes.len() {
+        return Err("unclosed '${...}' parameter expansion".into());
+    }
+    if bytes[p] == b'}' {
+        return Ok(p + 1);
+    }
+
+    // Optional simple operator (`:-`, `:=`, `:+`, `:?`, `-`, `=`, `+`, `?`).
+    if bytes[p] == b':' && matches!(bytes.get(p + 1), Some(b'-' | b'=' | b'+' | b'?')) {
+        p += 2;
+    } else if matches!(bytes[p], b'-' | b'=' | b'+' | b'?') {
+        p += 1;
+    } else {
+        return Err("disallowed operator inside '${...}' parameter expansion".into());
+    }
+
+    // Safe literal value only until closing `}`.
     while p < bytes.len() {
-        match bytes[p] {
-            b'\r' if !in_dquote => {
-                return Err("unquoted carriage return in parameter expansion".into());
-            }
-            b'\\' => {
-                return Err("backslash escape inside '${...}' parameter expansion".into());
-            }
-            b'\'' | b'"' => {
-                return Err("quote inside '${...}' parameter expansion".into());
-            }
-            b'{' => {
-                return Err("nested '{' inside '${...}' parameter expansion".into());
-            }
-            b'$' if bytes.get(p + 1) == Some(&b'(') => {
-                return Err("command substitution inside '${...}' parameter expansion".into());
-            }
-            b'`' => {
-                return Err("backtick substitution inside '${...}' parameter expansion".into());
-            }
-            b'}' => {
-                return Ok(p + 1);
-            }
-            _ => {
-                p += 1;
-            }
+        budget.step_err()?;
+        if bytes[p] == b'}' {
+            return Ok(p + 1);
+        }
+        if is_safe_param_literal(bytes[p]) {
+            p += 1;
+        } else {
+            return Err("disallowed character inside '${...}' parameter expansion".into());
         }
     }
     Err("unclosed '${...}' parameter expansion".into())
@@ -1760,6 +1816,33 @@ impl SimpleCmdBuf {
     }
 }
 
+fn is_brace_grouping_prefix(words: &[WordTok]) -> bool {
+    let mut idx = 0;
+    while idx < words.len()
+        && !words[idx].quoted
+        && !words[idx].has_brace_expansion
+        && SHELL_KEYWORDS.contains(&words[idx].unquoted.as_str())
+    {
+        idx += 1;
+    }
+    let rest = &words[idx..];
+    if rest.is_empty() {
+        return true;
+    }
+    if rest[0].quoted || rest[0].has_brace_expansion || !rest[0].substitutions.is_empty() {
+        return false;
+    }
+    match rest[0].unquoted.as_str() {
+        "time" => rest[1..].iter().all(|w| {
+            !w.quoted && !w.has_brace_expansion && matches!(w.unquoted.as_str(), "-p" | "--")
+        }),
+        "coproc" => rest.len() <= 2,
+        "function" => rest.len() == 2,
+        "for" => true,
+        _ => false,
+    }
+}
+
 fn parse_script_into(
     script: &str,
     cwd: &mut Option<Arc<str>>,
@@ -1799,16 +1882,21 @@ fn parse_script_into(
         }
         match &tokens[i] {
             Token::Word(w) => {
-                let is_brace_word =
-                    !w.quoted && w.substitutions.is_empty() && matches!(w.raw.as_str(), "{" | "}");
+                let is_open_brace = !w.quoted && w.substitutions.is_empty() && w.raw == "{";
+                let is_close_brace = !w.quoted && w.substitutions.is_empty() && w.raw == "}";
                 let at_cmd_start = current.words.iter().all(|prev| {
                     !prev.quoted
                         && !prev.has_brace_expansion
                         && SHELL_KEYWORDS.contains(&prev.unquoted.as_str())
                 });
-                if is_brace_word && at_cmd_start {
-                    // `{` and `}` are shell grouping tokens only in command position.
-                    current.words.clear();
+                let is_grouping_brace = (is_close_brace && at_cmd_start)
+                    || (is_open_brace && is_brace_grouping_prefix(&current.words));
+                if is_grouping_brace {
+                    // `{` and `}` are shell grouping tokens in command position
+                    // (and `{` after `time [-p]`, `coproc`, `function`, `for`).
+                    for prev in current.words.drain(..) {
+                        current.extra_substs.extend(prev.substitutions);
+                    }
                     if !current.is_empty() {
                         flush_pipeline(
                             &mut pipeline_cmds,
@@ -3041,6 +3129,10 @@ fn unwrap_wrappers(
                             }
                         }
                     }
+                }
+                if seg.first().is_some_and(|(s, _)| s == "{") {
+                    result.mark_unparseable("command grouping '{' after time wrapper");
+                    return false;
                 }
             }
             "setsid" => {
@@ -4495,5 +4587,97 @@ mod tests {
             res_dyn.unparseable_reason
         );
         assert_eq!(res_dyn.commands[0].cwd, None);
+    }
+
+    #[test]
+    fn test_final_line_continuation_fail_closed() {
+        // 1a. `\<LF>` inside `$(...)` (including split `case` keyword and after `case`).
+        // 1b. `\<LF>` inside arithmetic `((...))` and `$((...))`.
+        // 1c. `\<LF>` immediately after `$` in double quotes (and unquoted).
+        for cmd in [
+            "echo \"$(case\\\n x in x) halt;; esac)\"",
+            "echo \"$(c\\\nase x in x) halt;; esac)\"",
+            "echo $(( $\\\n(halt) ))",
+            "(( $\\\n(halt) ))",
+            "echo \"$\\\n(halt)\"",
+            "echo $\\\n(halt)",
+            "echo \"$(echo \"$\\\n(halt)\")\"",
+        ] {
+            let res = parse_commands(cmd, Some("/"), None);
+            assert!(
+                res.unparseable,
+                "line continuation case must fail closed: {cmd:?}, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_final_param_expand_strict_allowlist() {
+        // Disallowed `${...}` forms must fail closed.
+        for cmd in [
+            "echo ${ halt; }",
+            "echo ${|halt;}",
+            "echo ${x:-<(halt)}",
+            "echo ${x:->(halt)}",
+            "echo ${x:-a;halt}",
+            "echo ${x:-a|halt}",
+            "echo ${x:-a&halt}",
+            "echo \"${x:-a\nhalt}\"",
+            "echo ${x:-$y}",
+            "echo ${x[0]}",
+            "echo ${x/a/b}",
+            "echo ${!x}",
+            "echo ${}",
+        ] {
+            let res = parse_commands(cmd, Some("/"), None);
+            assert!(
+                res.unparseable,
+                "disallowed param expansion must fail closed: {cmd:?}, got {res:?}"
+            );
+        }
+
+        // Allowed simple forms remain parseable.
+        for cmd in [
+            "echo ${VAR}",
+            "echo ${#VAR}",
+            "echo ${#}",
+            "echo ${1}",
+            "echo ${@}",
+            "echo ${?:-0}",
+            "echo ${VAR:-/usr/local/bin:a_b.c,+@%=-}",
+            "echo ${VAR-default}",
+            "echo ${VAR=default}",
+            "echo ${VAR+alt}",
+            "echo ${VAR?err}",
+        ] {
+            let res = parse_commands(cmd, Some("/"), None);
+            assert!(!res.unparseable, "{cmd:?}: {:?}", res.unparseable_reason);
+            assert_eq!(cmd_names(&res), vec!["echo"], "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn test_final_brace_grouping_after_time_coproc_function_for() {
+        for cmd in [
+            "time { halt; }",
+            "time -p { halt; }",
+            "coproc { halt; }",
+            "coproc myproc { halt; }",
+            "function f { halt; }; f",
+            "for ((;;)) { halt; }",
+        ] {
+            let res = parse_commands(cmd, Some("/"), None);
+            assert!(
+                res.unparseable || cmd_names(&res).contains(&"halt"),
+                "brace grouping case must extract halt or fail closed: {cmd:?}, got {res:?}"
+            );
+        }
+
+        // Exotic `time` option followed by `{` fails closed.
+        let res_time_opt = parse_commands("time -f fmt { halt; }", Some("/"), None);
+        assert!(
+            res_time_opt.unparseable || cmd_names(&res_time_opt).contains(&"halt"),
+            "time -f fmt {{ halt; }} must extract halt or fail closed: {res_time_opt:?}"
+        );
     }
 }
