@@ -1,0 +1,157 @@
+{
+  "_doc": "Single source of truth for agent-guard hook wiring across coding-agent providers.",
+  "version": 1,
+  "command": "agent-guard",
+  "required_categories": ["shell", "file_read", "file_write"],
+  "categories": {
+    "shell": "Shell and terminal command execution tools.",
+    "file_read": "File reading, searching, and directory listing tools.",
+    "file_write": "File creation, editing, and patching tools.",
+    "session": "Session startup and teardown lifecycle hooks.",
+    "stop": "Agent turn stop lifecycle hooks."
+  },
+  "providers": {
+    "claude": {
+      "doc": "Claude Code settings.json hooks.",
+      "format": "claude-json",
+      "flavour": "claude",
+      "config_path": ".claude/settings.json",
+      "events": {
+        "PreToolUse": [
+          {"category": "shell", "matcher": "Bash", "timeout": 15},
+          {"category": "file_read", "matcher": "Read|Grep|Glob", "timeout": 15},
+          {"category": "file_write", "matcher": "Edit|Write|MultiEdit|NotebookEdit", "timeout": 15}
+        ],
+        "PostToolUse": [
+          {"category": "shell", "matcher": "Bash", "timeout": 10, "flags": "--hint-only"}
+        ],
+        "PostToolUseFailure": [
+          {"category": "shell", "matcher": "Bash", "timeout": 10, "flags": "--hint-only"}
+        ],
+        "SessionStart": [
+          {"category": "session", "matcher": "*", "timeout": 10}
+        ],
+        "Stop": [
+          {"category": "stop", "matcher": "*", "timeout": 10}
+        ]
+      },
+      "session_end": {"subcommand": "session-end", "timeout": 120}
+    },
+    "codex": {
+      "doc": "Codex CLI hooks.json hooks.",
+      "format": "codex-json",
+      "flavour": "claude",
+      "config_path": ".codex/hooks.json",
+      "events": {
+        "PreToolUse": [
+          {"category": "shell", "matcher": "Bash"},
+          {"category": "file_read", "matcher": "Read|Grep|Glob"},
+          {"category": "file_write", "matcher": "apply_patch|Edit|Write"}
+        ],
+        "PostToolUse": [
+          {"category": "shell", "matcher": "Bash", "flags": "--hint-only"}
+        ]
+      },
+      "stop": {"subcommand": "session-end --codex"}
+    },
+    "gemini": {
+      "doc": "Gemini CLI settings.json hooks (BeforeTool/AfterTool, exit-code 2 flavour, timeout in ms).",
+      "format": "gemini-json",
+      "flavour": "exit2",
+      "config_path": ".gemini/settings.json",
+      "timeout_ms": 15000,
+      "after": {
+        "event": "AfterTool",
+        "matcher": "run_shell_command",
+        "timeout_ms": 10000,
+        "flags": "--hint-only"
+      },
+      "combined": {
+        "shell": "run_shell_command",
+        "file_read": "read_file|grep_search|glob|list_directory",
+        "file_write": "write_file|replace"
+      }
+    },
+    "antigravity": {
+      "doc": "Antigravity CLI hooks.json (decision JSON flavour on stdout).",
+      "format": "agy-json",
+      "flavour": "decision",
+      "config_path": ".gemini/config/hooks.json",
+      "all": true,
+      "timeout": 15,
+      "post": {"matcher": "run_command", "flags": "--hint-only"},
+      "hook_name": "agent-guard"
+    },
+    "grok": {
+      "doc": "Grok CLI hooks/agent-guard.json (combined matcher, exit-code 2 flavour).",
+      "format": "grok-json",
+      "flavour": "exit2",
+      "config_path": ".grok/hooks/agent-guard.json",
+      "timeout": 15,
+      "post": {
+        "events": ["PostToolUse", "PostToolUseFailure"],
+        "matcher": "Bash|run_terminal_command|run_terminal_cmd",
+        "flags": "--hint-only"
+      },
+      "combined": {
+        "shell": "Bash|run_terminal_command|run_terminal_cmd",
+        "file_read": "Read|read_file|view_file|Grep|Glob",
+        "file_write": "Edit|Write|MultiEdit|search_replace|write_file"
+      }
+    },
+    "kimi": {
+      "doc": "Kimi CLI config.toml [[hooks]] block (exit-code 2 flavour).",
+      "format": "kimi-toml",
+      "flavour": "exit2",
+      "config_path": ".kimi-code/config.toml",
+      "timeout": 15,
+      "wrap": "^(%s)$",
+      "no_post_hint": "Kimi PostToolUseFailure is fire-and-forget and does not surface additionalContext.",
+      "combined": {
+        "shell": "Bash",
+        "file_read": "Read|Grep|Glob",
+        "file_write": "Edit|Write"
+      }
+    },
+    "crush": {
+      "doc": "Crush crush.json hooks (case-insensitive matcher, exit-code 2 flavour).",
+      "format": "crush-json",
+      "flavour": "exit2",
+      "config_path": ".config/crush/crush.json",
+      "timeout": 15,
+      "wrap": "(?i)^(%s)$",
+      "post": {
+        "events": ["PostToolUse", "PostToolUseFailure"],
+        "matcher": "(?i)^(bash)$",
+        "flags": "--hint-only"
+      },
+      "combined": {
+        "shell": "bash",
+        "file_read": "view|grep|glob|ls",
+        "file_write": "edit|multiedit|write"
+      }
+    },
+    "opencode": {
+      "doc": "OpenCode 2.x plugin adapter (execute.before/execute.after + permission.assert).",
+      "format": "plugin",
+      "flavour": "exit2ask",
+      "config_path": ".config/opencode/plugins/agent-guard.js",
+      "all": true,
+      "plugin": "adapters/agent-guard.opencode.js",
+      "post": "The plugin hook execute.after calls agent-guard with --hint-only and appends any hint to tool output."
+    },
+    "pi": {
+      "doc": "Pi extension adapter (tool_call/tool_result).",
+      "format": "plugin",
+      "flavour": "exit2ask",
+      "config_path": ".pi/agent/extensions/agent-guard.ts",
+      "all": true,
+      "plugin": "adapters/agent-guard.ts",
+      "post": "The extension event tool_result calls agent-guard with --hint-only and appends any hint to tool content."
+    }
+  },
+  "aliases": {
+    "agy": "antigravity",
+    "kimi-code": "kimi"
+  }
+}

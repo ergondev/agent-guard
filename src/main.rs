@@ -20,11 +20,15 @@ USAGE:
     agent-guard [OPTIONS]
     agent-guard check --config <PATH>
     agent-guard test --config <PATH> --fixtures <PATH>
+    agent-guard hookgen <SUBCOMMAND> [OPTIONS]
+    agent-guard install [OPTIONS]
     agent-guard session-end [OPTIONS]
 
 SUBCOMMANDS:
     check                 Validate a TOML policy configuration and exit 0 on success
     test                  Replay a JSON fixture suite against a policy configuration
+    hookgen               Generate and check provider hook configurations
+    install               Install or verify provider hook configurations
     session-end           Handle session-end lifecycle cleanup
 
 OPTIONS:
@@ -51,6 +55,12 @@ enum Command {
     Test {
         config: PathBuf,
         fixtures: PathBuf,
+    },
+    Hookgen {
+        rest: Vec<String>,
+    },
+    Install {
+        rest: Vec<String>,
     },
     SessionEnd {
         rest: Vec<String>,
@@ -136,6 +146,20 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
     match args.first().and_then(|s| s.to_str()) {
         Some("check") => return parse_check_args(&args[1..]),
         Some("test") => return parse_test_args(&args[1..]),
+        Some("hookgen") => {
+            let rest = args[1..]
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            return Ok(Command::Hookgen { rest });
+        }
+        Some("install") => {
+            let rest = args[1..]
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            return Ok(Command::Install { rest });
+        }
         Some("session-end") => {
             let rest = args[1..]
                 .iter()
@@ -280,6 +304,12 @@ fn main() {
         }
         Command::Test { config, fixtures } => {
             process::exit(run_test(&config, &fixtures));
+        }
+        Command::Hookgen { rest } => {
+            process::exit(agent_guard::hookgen::run_cli(&rest));
+        }
+        Command::Install { rest } => {
+            process::exit(agent_guard::install::run_cli(&rest));
         }
         Command::SessionEnd { rest } => {
             if protocol::is_disabled() {
