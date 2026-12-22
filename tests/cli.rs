@@ -1,0 +1,83 @@
+//! Integration tests for the `agent-guard` CLI binary.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_agent-guard")
+}
+
+fn run_with_stdin(args: &[&str], stdin_data: &str, envs: &[(&str, &str)]) -> (i32, String, String) {
+    let mut cmd = Command::new(bin());
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn agent-guard");
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(stdin_data.as_bytes());
+    }
+    let out = child.wait_with_output().expect("wait on agent-guard");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn test_version_and_help() {
+    let (code, out, err) = run_with_stdin(&["--version"], "", &[]);
+    assert_eq!(code, 0);
+    assert!(out.contains("agent-guard 0.1.0"), "stdout: {out}");
+    assert!(err.is_empty());
+
+    let (code, out, _) = run_with_stdin(&["--help"], "", &[]);
+    assert_eq!(code, 0);
+    assert!(out.contains("--flavour"));
+    assert!(out.contains("--hint-only"));
+    assert!(out.contains("--config"));
+    assert!(out.contains("session-end"));
+}
+
+#[test]
+fn test_hook_stdin_modes_and_fail_open() {
+    let payload = r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git status"}}"#;
+    for flavour in ["claude", "decision", "exit2", "exit2ask"] {
+        let (code, out, err) = run_with_stdin(&["--flavour", flavour], payload, &[]);
+        assert_eq!(code, 0, "flavour={flavour}");
+        assert!(out.is_empty(), "flavour={flavour} stdout={out}");
+        assert!(err.is_empty(), "flavour={flavour} stderr={err}");
+    }
+
+    // Invalid JSON fails open with exit 0.
+    let (code, out, _) = run_with_stdin(&["--flavour", "exit2"], "not json at all", &[]);
+    assert_eq!(code, 0);
+    assert!(out.is_empty());
+
+    // AGENT_GUARD_DISABLE=1 fails open with exit 0.
+    let (code, out, _) = run_with_stdin(
+        &["--flavour", "exit2"],
+        payload,
+        &[("AGENT_GUARD_DISABLE", "1")],
+    );
+    assert_eq!(code, 0);
+    assert!(out.is_empty());
+
+    // --hint-only and --config accepted.
+    let (code, out, _) = run_with_stdin(
+        &["--hint-only", "--config", "/nonexistent/guard.toml"],
+        r#"{"tool_name":"Bash"}"#,
+        &[],
+    );
+    assert_eq!(code, 0);
+    assert!(out.is_empty());
+
+    // session-end subcommand exits 0.
+    let (code, out, _) = run_with_stdin(&["session-end"], "", &[]);
+    assert_eq!(code, 0);
+    assert!(out.is_empty());
+}
