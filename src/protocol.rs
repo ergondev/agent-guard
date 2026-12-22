@@ -1,8 +1,7 @@
 //! Hook I/O protocol: payload normalisation across coding-agent providers,
 //! event classification, output formatting per flavour, and fail-closed config loading.
 
-use crate::{path, shlex};
-use serde::Deserialize;
+use crate::{config, path, shlex};
 use serde_json::{Map, Value, json};
 use std::fmt;
 use std::path::Path;
@@ -11,19 +10,12 @@ use std::str::FromStr;
 /// Maximum total stdin payload size accepted by the CLI (`1 MiB`).
 pub const MAX_STDIN_BYTES: usize = 1_048_576;
 
-/// Placeholder configuration root parsed from TOML (rule engine expands this).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GuardConfig {
-    #[serde(default)]
-    pub version: Option<u32>,
-}
+pub use crate::config::{CompiledConfig, GuardConfig};
 
-/// Load a TOML configuration file, returning an explicit error if unreadable or invalid.
-pub fn load_config(path: &Path) -> Result<GuardConfig, String> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| format!("failed to read config '{}': {e}", path.display()))?;
-    toml::from_str(&raw).map_err(|e| format!("invalid TOML in config '{}': {e}", path.display()))
+/// Load, parse, and validate a TOML configuration file, returning an explicit error
+/// if unreadable, invalid TOML, or containing invalid patterns.
+pub fn load_config(path: &Path) -> Result<CompiledConfig, String> {
+    config::load_config(path)
 }
 
 /// Output wire format expected by the calling agent harness.
@@ -566,7 +558,7 @@ mod tests {
     fn test_load_config_errors_on_missing_or_invalid() {
         assert!(load_config(Path::new("/nonexistent/agent-guard-test.toml")).is_err());
         let parsed: GuardConfig = toml::from_str("version = 1\n").unwrap();
-        assert_eq!(parsed, GuardConfig { version: Some(1) });
+        assert_eq!(parsed.version, Some(1));
         // Unknown fields must be rejected (`#[serde(deny_unknown_fields)]`).
         assert!(toml::from_str::<GuardConfig>("version = 1\nunknown_key = true\n").is_err());
     }
