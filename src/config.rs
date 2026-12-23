@@ -5,6 +5,7 @@
 //! pattern is compiled and validated eagerly when loading the configuration.
 
 use crate::path;
+use crate::plugin::{CompiledPlugin, MAX_PLUGINS, PluginConfig, compile_plugin};
 use crate::protocol::HookEvent;
 use crate::rx::Re;
 use glob::{MatchOptions, Pattern};
@@ -165,6 +166,8 @@ pub struct GuardConfig {
     pub builtins: BuiltinsConfig,
     #[serde(default)]
     pub rules: Vec<RuleConfig>,
+    #[serde(default)]
+    pub plugins: Vec<PluginConfig>,
 }
 
 /// Global engine defaults (`[defaults]`).
@@ -626,6 +629,7 @@ pub struct CompiledConfig {
     pub defaults: CompiledDefaults,
     pub builtins: CompiledBuiltins,
     pub rules: Vec<CompiledRule>,
+    pub plugins: Vec<CompiledPlugin>,
     /// Ordered list of policy layers that contributed to this compiled configuration.
     pub layers: Vec<LayerSummary>,
 }
@@ -722,6 +726,23 @@ impl GuardConfig {
         // preserving config file order on equal priority.
         compiled_rules.sort_by_key(|a| std::cmp::Reverse(a.priority));
 
+        // Compile external policy plugins.
+        if self.plugins.len() > MAX_PLUGINS {
+            return Err(format!(
+                "plugin limit exceeded: {} configured (maximum {MAX_PLUGINS})",
+                self.plugins.len()
+            ));
+        }
+        let mut seen_plugin_ids = HashSet::new();
+        let mut compiled_plugins = Vec::with_capacity(self.plugins.len());
+        for (idx, plugin) in self.plugins.into_iter().enumerate() {
+            let compiled = compile_plugin(plugin, idx, None)?;
+            if !seen_plugin_ids.insert(compiled.id.clone()) {
+                return Err(format!("duplicate plugin id '{}'", compiled.id));
+            }
+            compiled_plugins.push(compiled);
+        }
+
         Ok(CompiledConfig {
             version: self.version,
             defaults,
@@ -731,6 +752,7 @@ impl GuardConfig {
                 git_commit_trailers,
             },
             rules: compiled_rules,
+            plugins: compiled_plugins,
             layers: Vec::new(),
         })
     }
@@ -842,6 +864,9 @@ pub fn load_config(path: &Path) -> Result<CompiledConfig, String> {
     for rule in &mut compiled.rules {
         rule.source = Some(path.to_path_buf());
     }
+    for plugin in &mut compiled.plugins {
+        plugin.source = Some(path.to_path_buf());
+    }
     compiled.layers.push(LayerSummary {
         path: path.to_path_buf(),
         kind: LayerKind::Base,
@@ -871,8 +896,10 @@ impl CompiledConfig {
         } else {
             active_builtins.join(", ")
         };
+        let total_plugins = self.plugins.len();
+        let enabled_plugins = self.plugins.iter().filter(|p| p.enabled).count();
         format!(
-            "rules: {enabled}/{total} enabled, builtins: [{builtins_str}], on_unparseable: {}",
+            "rules: {enabled}/{total} enabled, plugins: {enabled_plugins}/{total_plugins} enabled, builtins: [{builtins_str}], on_unparseable: {}",
             self.defaults.on_unparseable
         )
     }

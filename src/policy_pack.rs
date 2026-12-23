@@ -25,6 +25,7 @@ use crate::config::{
     RuleConfig, UnparseableAction, compile_rule, default_secret_read_patterns,
 };
 use crate::path;
+use crate::plugin::{CompiledPlugin, MAX_PLUGINS, PluginConfig, compile_plugin};
 use crate::rx::Re;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -70,6 +71,8 @@ struct RawLayerConfig {
     builtins: Option<RawBuiltinsConfig>,
     #[serde(default)]
     rules: Vec<RuleConfig>,
+    #[serde(default)]
+    plugins: Option<Vec<PluginConfig>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -205,6 +208,8 @@ struct MergeState {
 
     rules: Vec<CompiledRule>,
     seen_rule_ids: HashMap<String, PathBuf>,
+    plugins: Vec<CompiledPlugin>,
+    seen_plugin_ids: HashMap<String, PathBuf>,
     layers: Vec<LayerSummary>,
 }
 
@@ -469,6 +474,38 @@ impl MergeState {
             self.rules.push(compiled);
         }
 
+        // 4. Reject [[plugins]] in repo-local configs; compile and merge from trusted layers.
+        if let Some(raw_plugins) = raw.plugins {
+            if is_repo_local {
+                return Err(format!(
+                    "repo-local config '{}' must not define [[plugins]]",
+                    layer_path.display()
+                ));
+            }
+            for (idx, plugin) in raw_plugins.into_iter().enumerate() {
+                if self.plugins.len() >= MAX_PLUGINS {
+                    return Err(format!(
+                        "plugin limit exceeded in '{}' (maximum {} plugins)",
+                        layer_path.display(),
+                        MAX_PLUGINS
+                    ));
+                }
+                let compiled = compile_plugin(plugin, idx, Some(layer_path.to_path_buf()))
+                    .map_err(|e| format!("invalid config '{}': {e}", layer_path.display()))?;
+                if let Some(prev) = self.seen_plugin_ids.get(&compiled.id) {
+                    return Err(format!(
+                        "duplicate plugin id '{}' in '{}' (already defined in '{}')",
+                        compiled.id,
+                        layer_path.display(),
+                        prev.display()
+                    ));
+                }
+                self.seen_plugin_ids
+                    .insert(compiled.id.clone(), layer_path.to_path_buf());
+                self.plugins.push(compiled);
+            }
+        }
+
         self.layers.push(LayerSummary {
             path: layer_path.to_path_buf(),
             kind,
@@ -524,6 +561,7 @@ impl MergeState {
                 },
             },
             rules: self.rules,
+            plugins: self.plugins,
             layers: self.layers,
         })
     }
