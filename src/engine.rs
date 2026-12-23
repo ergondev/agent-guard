@@ -1149,4 +1149,367 @@ forbidden_patterns = ["(?im)^Co-Authored-By:"]
             "expected fail-closed for oversized arg count, got {dec:?}"
         );
     }
+
+    #[test]
+    fn test_final_h1_codex_apply_patch_via_command_key() {
+        let engine = Engine::from_toml(
+            r#"
+[builtins.secret_read]
+enabled = true
+
+[builtins.protected_paths]
+enabled = true
+paths = ["/etc/**"]
+"#,
+        )
+        .unwrap();
+
+        let dec = eval_req(
+            &engine,
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "apply_patch",
+                "tool_input": {
+                    "command": "*** Begin Patch\n*** Delete File: /etc/passwd\n*** End Patch"
+                },
+                "cwd": "/workspace/app"
+            }),
+        );
+        assert!(
+            matches!(dec, Decision::Deny { .. }),
+            "expected deny for apply_patch command deleting /etc/passwd, got {dec:?}"
+        );
+
+        let dec_secret = eval_req(
+            &engine,
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "apply_patch",
+                "tool_input": {
+                    "command": "*** Begin Patch\n*** Update File: .env\n@@\n-A=1\n+A=2\n*** End Patch"
+                },
+                "cwd": "/workspace/app"
+            }),
+        );
+        assert!(
+            matches!(dec_secret, Decision::Deny { .. }),
+            "expected deny for apply_patch command touching .env, got {dec_secret:?}"
+        );
+    }
+
+    #[test]
+    fn test_final_h2_provider_tool_names_replace_search_replace_view_read_many_files() {
+        let engine = Engine::from_toml(
+            r#"
+[builtins.secret_read]
+enabled = true
+
+[builtins.protected_paths]
+enabled = true
+paths = ["/etc/**"]
+"#,
+        )
+        .unwrap();
+
+        for tool in ["replace", "search_replace"] {
+            let dec = eval_req(
+                &engine,
+                json!({
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": tool,
+                    "tool_input": {"file_path": "/etc/hosts"},
+                    "cwd": "/workspace/app"
+                }),
+            );
+            assert!(
+                matches!(dec, Decision::Deny { .. }),
+                "expected deny for {tool} on /etc/hosts, got {dec:?}"
+            );
+        }
+
+        let dec_view = eval_req(
+            &engine,
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "view",
+                "tool_input": {"path": ".env"},
+                "cwd": "/workspace/app"
+            }),
+        );
+        assert!(
+            matches!(dec_view, Decision::Deny { .. }),
+            "expected deny for view on .env, got {dec_view:?}"
+        );
+
+        let dec_many = eval_req(
+            &engine,
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "read_many_files",
+                "tool_input": {"paths": ["README.md", ".env"]},
+                "cwd": "/workspace/app"
+            }),
+        );
+        assert!(
+            matches!(dec_many, Decision::Deny { .. }),
+            "expected deny for read_many_files on .env, got {dec_many:?}"
+        );
+    }
+
+    #[test]
+    fn test_final_h3_unquoted_variable_word_splitting_fails_closed() {
+        let engine = Engine::from_toml(
+            r#"
+[builtins.secret_read]
+enabled = true
+
+[builtins.protected_paths]
+enabled = true
+paths = ["/etc/**"]
+"#,
+        )
+        .unwrap();
+
+        let dec_rm = eval_req(
+            &engine,
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "X='-rf /etc'; rm $X"},
+                "cwd": "/workspace/app"
+            }),
+        );
+        assert!(
+            matches!(dec_rm, Decision::Deny { .. } | Decision::Ask { .. }),
+            "expected fail-closed for word-split rm $X, got {dec_rm:?}"
+        );
+
+        let dec_cat = eval_req(
+            &engine,
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "F='-n .env'; cat $F"},
+                "cwd": "/workspace/app"
+            }),
+        );
+        assert!(
+            matches!(dec_cat, Decision::Deny { .. } | Decision::Ask { .. }),
+            "expected fail-closed for word-split cat $F, got {dec_cat:?}"
+        );
+
+        // Literal filename with spaces (no variable expansion) remains allowed.
+        let dec_safe = eval_req(
+            &engine,
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "cat 'my notes.txt'"},
+                "cwd": "/workspace/app"
+            }),
+        );
+        assert_eq!(dec_safe, Decision::Allow);
+    }
+
+    #[test]
+    fn test_final_h4_dynamic_command_head_fails_closed() {
+        let engine_protected = Engine::from_toml(
+            r#"
+[builtins.protected_paths]
+enabled = true
+paths = ["/etc/**"]
+"#,
+        )
+        .unwrap();
+
+        for cmd in [
+            "C=rm; $C -rf /etc",
+            "/bin/r? -rf /etc",
+            "/bin/r* /etc/hosts",
+            "/bin/[r]m /etc/hosts",
+            "{rm,ls} /etc/hosts",
+            "`which rm` /etc/hosts",
+        ] {
+            let dec = eval_req(
+                &engine_protected,
+                json!({
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": cmd},
+                    "cwd": "/workspace/app"
+                }),
+            );
+            assert!(
+                matches!(dec, Decision::Deny { .. } | Decision::Ask { .. }),
+                "expected protected_paths fail-closed for {cmd:?}, got {dec:?}"
+            );
+        }
+
+        let engine_secret = Engine::from_toml(
+            r#"
+[builtins.secret_read]
+enabled = true
+"#,
+        )
+        .unwrap();
+
+        let dec = eval_req(
+            &engine_secret,
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "C=cat; $C .env"},
+                "cwd": "/workspace/app"
+            }),
+        );
+        assert!(
+            matches!(dec, Decision::Deny { .. } | Decision::Ask { .. }),
+            "expected secret_read fail-closed for dynamic command head, got {dec:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_final_h5_symlink_dotdot_resolved_before_normpath() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "agent_guard_h5_symlink_dotdot_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Symlink `l -> /usr/bin`, so `l/../../etc/hosts` resolves to `/etc/hosts`,
+        // whereas lexical normpath would collapse `l/..` to `<base>/../etc/hosts`.
+        let link_bin = base.join("l");
+        symlink("/usr/bin", &link_bin).unwrap();
+
+        let engine = Engine::from_toml(
+            r#"
+[builtins.secret_read]
+enabled = true
+patterns = ["/etc/hosts"]
+
+[builtins.protected_paths]
+enabled = true
+paths = ["/etc/**"]
+"#,
+        )
+        .unwrap();
+
+        let cwd = base.to_string_lossy().into_owned();
+
+        // Shell command: `rm l/../../etc/hosts` -> Denied by protected_paths.
+        let dec_rm = eval_req(
+            &engine,
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "rm l/../../etc/hosts"},
+                "cwd": cwd
+            }),
+        );
+        assert!(
+            matches!(dec_rm, Decision::Deny { .. }),
+            "expected deny for rm l/../../etc/hosts, got {dec_rm:?}"
+        );
+
+        // Shell command: `cat l/../../etc/hosts` -> Denied by secret_read.
+        let dec_cat = eval_req(
+            &engine,
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "cat l/../../etc/hosts"},
+                "cwd": cwd
+            }),
+        );
+        assert!(
+            matches!(dec_cat, Decision::Deny { .. }),
+            "expected deny for cat l/../../etc/hosts, got {dec_cat:?}"
+        );
+
+        // Tool write: `Write { file_path: "l/../../etc/hosts" }` -> Denied by protected_paths.
+        let dec_write = eval_req(
+            &engine,
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Write",
+                "tool_input": {"file_path": "l/../../etc/hosts", "content": "x"},
+                "cwd": cwd
+            }),
+        );
+        assert!(
+            matches!(dec_write, Decision::Deny { .. }),
+            "expected deny for Write l/../../etc/hosts, got {dec_write:?}"
+        );
+
+        // Shell output redirect: `echo x > l/../../etc/hosts` -> Denied by protected_paths.
+        let dec_redir = eval_req(
+            &engine,
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "echo x > l/../../etc/hosts"},
+                "cwd": cwd
+            }),
+        );
+        assert!(
+            matches!(dec_redir, Decision::Deny { .. }),
+            "expected deny for redirect > l/../../etc/hosts, got {dec_redir:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_final_medium_cp_mv_attached_target_dir_flags() {
+        let engine = Engine::from_toml(
+            r#"
+[builtins.protected_paths]
+enabled = true
+paths = ["/etc/**"]
+"#,
+        )
+        .unwrap();
+
+        for cmd in [
+            "cp -t/etc foo.txt",
+            "cp -rt/etc foo.txt",
+            "cp --target=/etc foo.txt",
+            "cp --target /etc foo.txt",
+            "cp --target-directory=/etc foo.txt",
+            "mv -t/etc foo.txt",
+            "mv -ft/etc foo.txt",
+            "mv --target=/etc foo.txt",
+            "mv --target-directory=/etc foo.txt",
+        ] {
+            let dec = eval_req(
+                &engine,
+                json!({
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": cmd},
+                    "cwd": "/workspace/app"
+                }),
+            );
+            assert!(
+                matches!(dec, Decision::Deny { .. }),
+                "expected deny for {cmd:?}, got {dec:?}"
+            );
+        }
+
+        // Safe target directory remains allowed.
+        let dec_safe = eval_req(
+            &engine,
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "cp -t/workspace/out foo.txt"},
+                "cwd": "/workspace/app"
+            }),
+        );
+        assert_eq!(dec_safe, Decision::Allow);
+    }
 }

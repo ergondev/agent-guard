@@ -27,6 +27,8 @@ pub struct GuardHit {
 const READ_TOOLS: &[&str] = &[
     "read",
     "read_file",
+    "read_many_files",
+    "view",
     "view_file",
     "viewfile",
     "cat",
@@ -63,6 +65,8 @@ const WRITE_TOOLS: &[&str] = &[
     "create_file",
     "delete_file",
     "remove_file",
+    "replace",
+    "search_replace",
     "replace_file_content",
     "multi_replace_file_content",
     "write_to_file",
@@ -106,6 +110,7 @@ const PATCH_TEXT_KEYS: &[&str] = &[
     "patch_text",
     "content",
     "text",
+    "command",
 ];
 
 /// Return `true` if `s` contains unresolved shell expansion or glob metacharacters.
@@ -116,10 +121,37 @@ pub fn has_unresolved_shell_expansion(s: &str) -> bool {
 
 /// Outcome of resolving a single shell path argument with fail-closed tracking.
 enum ExtractedPath {
-    Resolved(String),
+    Resolved {
+        lexical: String,
+        canonical: Option<String>,
+    },
     UnresolvedExpansion(String),
     UnknownCwd(String),
     ArgLimitExceeded,
+}
+
+/// Resolve a raw path against `cwd`, returning its lexically normalised form and,
+/// when symlink resolution on the raw joined path (before `normpath` collapses `..`)
+/// produces a different path, the canonicalised form as well.
+fn resolve_path_variants(raw: &str, cwd: &str) -> (String, Option<String>) {
+    let expanded = path::expanduser(raw);
+    let raw_joined = if path::is_abs(&expanded) || cwd.is_empty() {
+        expanded
+    } else {
+        path::join(cwd, &expanded)
+    };
+    let lexical = path::normpath(&raw_joined);
+    let canon = path::canonicalise_with_existing_ancestor(&raw_joined);
+    let canonical = (canon != lexical).then_some(canon);
+    (lexical, canonical)
+}
+
+fn push_resolved_path(out: &mut Vec<String>, raw: &str, cwd: &str) {
+    let (lexical, canonical) = resolve_path_variants(raw, cwd);
+    out.push(lexical);
+    if let Some(canon) = canonical {
+        out.push(canon);
+    }
 }
 
 /// Resolve a raw path against `cwd`, expanding `~` and lexically normalising.
@@ -164,7 +196,7 @@ pub fn extract_apply_patch_paths(request: &HookRequest) -> Vec<String> {
                 if let Some(rest) = trimmed.strip_prefix(prefix) {
                     let target = rest.trim();
                     if !target.is_empty() {
-                        out.push(resolve_path(target, &request.cwd));
+                        push_resolved_path(&mut out, target, &request.cwd);
                     }
                 }
             }
@@ -183,14 +215,14 @@ pub fn extract_tool_paths(request: &HookRequest) -> Vec<String> {
             };
             match val {
                 Value::String(s) if !s.trim().is_empty() => {
-                    out.push(resolve_path(s.trim(), &request.cwd));
+                    push_resolved_path(&mut out, s.trim(), &request.cwd);
                 }
                 Value::Array(items) => {
                     for item in items {
                         if let Value::String(s) = item
                             && !s.trim().is_empty()
                         {
-                            out.push(resolve_path(s.trim(), &request.cwd));
+                            push_resolved_path(&mut out, s.trim(), &request.cwd);
                         }
                     }
                 }
@@ -203,22 +235,30 @@ pub fn extract_tool_paths(request: &HookRequest) -> Vec<String> {
 }
 
 /// Resolve a single shell command argument without falling back to `request.cwd`
-/// when `cmd.cwd` is unknown (`None`), and flagging unresolved shell expansions.
+/// when `cmd.cwd` is unknown (`None`), and flagging unresolved shell expansions
+/// (including variable expansions that introduce whitespace for word-splitting).
 fn resolve_command_arg(raw: &str, cmd: &ParsedCommand) -> ExtractedPath {
     let Some(expanded) = parse::expand_path(Some(raw), &cmd.env) else {
         return ExtractedPath::UnresolvedExpansion(raw.to_string());
     };
-    if has_unresolved_shell_expansion(&expanded) {
+    if has_unresolved_shell_expansion(&expanded)
+        || (raw.contains('$') && expanded.chars().any(char::is_whitespace))
+    {
         return ExtractedPath::UnresolvedExpansion(raw.to_string());
     }
     if path::is_abs(&expanded) {
-        return ExtractedPath::Resolved(path::normpath(&expanded));
+        let (lexical, canonical) = resolve_path_variants(&expanded, "");
+        return ExtractedPath::Resolved { lexical, canonical };
     }
     match cmd.cwd.as_deref() {
         Some(cwd) if !cwd.is_empty() => {
-            ExtractedPath::Resolved(path::normpath(&path::join(cwd, &expanded)))
+            let (lexical, canonical) = resolve_path_variants(&expanded, cwd);
+            ExtractedPath::Resolved { lexical, canonical }
         }
-        Some(_) => ExtractedPath::Resolved(path::normpath(&expanded)),
+        Some(_) => {
+            let (lexical, canonical) = resolve_path_variants(&expanded, "");
+            ExtractedPath::Resolved { lexical, canonical }
+        }
         None => ExtractedPath::UnknownCwd(raw.to_string()),
     }
 }
@@ -230,13 +270,18 @@ fn resolve_redirect_target(target: &str, redir_cwd: Option<&str>) -> ExtractedPa
     }
     let expanded = path::expanduser(target);
     if path::is_abs(&expanded) {
-        return ExtractedPath::Resolved(path::normpath(&expanded));
+        let (lexical, canonical) = resolve_path_variants(&expanded, "");
+        return ExtractedPath::Resolved { lexical, canonical };
     }
     match redir_cwd {
         Some(cwd) if !cwd.is_empty() => {
-            ExtractedPath::Resolved(path::normpath(&path::join(cwd, &expanded)))
+            let (lexical, canonical) = resolve_path_variants(&expanded, cwd);
+            ExtractedPath::Resolved { lexical, canonical }
         }
-        Some(_) => ExtractedPath::Resolved(path::normpath(&expanded)),
+        Some(_) => {
+            let (lexical, canonical) = resolve_path_variants(&expanded, "");
+            ExtractedPath::Resolved { lexical, canonical }
+        }
         None => ExtractedPath::UnknownCwd(target.to_string()),
     }
 }
@@ -244,9 +289,10 @@ fn resolve_redirect_target(target: &str, redir_cwd: Option<&str>) -> ExtractedPa
 /// Push a checked path into `out` while enforcing per-command count and byte caps.
 fn push_capped(out: &mut Vec<ExtractedPath>, total_bytes: &mut usize, item: ExtractedPath) -> bool {
     let item_bytes = match &item {
-        ExtractedPath::Resolved(s)
-        | ExtractedPath::UnresolvedExpansion(s)
-        | ExtractedPath::UnknownCwd(s) => s.len(),
+        ExtractedPath::Resolved { lexical, canonical } => {
+            lexical.len() + canonical.as_ref().map_or(0, String::len)
+        }
+        ExtractedPath::UnresolvedExpansion(s) | ExtractedPath::UnknownCwd(s) => s.len(),
         ExtractedPath::ArgLimitExceeded => 0,
     };
     if out.len() >= MAX_COMMAND_PATH_ARGS
@@ -258,6 +304,44 @@ fn push_capped(out: &mut Vec<ExtractedPath>, total_bytes: &mut usize, item: Extr
     *total_bytes = total_bytes.saturating_add(item_bytes);
     out.push(item);
     true
+}
+
+/// Extract an attached target-directory value from `-t<dir>` (including short-flag
+/// clusters such as `-rt<dir>` or `-ft<dir>`), `--target=<dir>`, or `--target-directory=<dir>`.
+fn extract_attached_target_dir(arg: &str) -> Option<&str> {
+    if let Some(target) = arg
+        .strip_prefix("--target-directory=")
+        .or_else(|| arg.strip_prefix("--target="))
+    {
+        return (!target.is_empty()).then_some(target);
+    }
+    if let Some(rest) = arg.strip_prefix('-')
+        && !rest.starts_with('-')
+        && let Some(t_pos) = rest.find('t')
+        && rest[..t_pos].chars().all(|c| c.is_ascii_alphabetic())
+    {
+        let after_t = &rest[t_pos + 1..];
+        if !after_t.is_empty() {
+            return Some(after_t);
+        }
+    }
+    None
+}
+
+/// Return `true` if `arg` is a short-flag cluster ending in `t` (e.g. `-t`, `-rt`, `-ft`)
+/// that consumes the following argument as a target directory.
+fn is_separate_target_dir_flag(arg: &str) -> bool {
+    if arg == "-t" || arg == "--target-directory" || arg == "--target" {
+        return true;
+    }
+    if let Some(rest) = arg.strip_prefix('-')
+        && !rest.starts_with('-')
+        && let Some(t_pos) = rest.find('t')
+        && rest[..t_pos].chars().all(|c| c.is_ascii_alphabetic())
+    {
+        return rest[t_pos + 1..].is_empty();
+    }
+    false
 }
 
 /// Extract candidate file path arguments from a parsed shell command with fail-closed
@@ -278,6 +362,14 @@ fn extract_command_paths_checked(cmd: &ParsedCommand) -> Vec<ExtractedPath> {
             continue;
         }
         if !after_double_dash && arg.starts_with('-') {
+            if head == "mv"
+                && let Some(target) = extract_attached_target_dir(arg)
+            {
+                if !push_capped(&mut out, &mut total_bytes, resolve_command_arg(target, cmd)) {
+                    break;
+                }
+                continue;
+            }
             if let Some((_, val)) = arg.split_once('=')
                 && !val.is_empty()
                 && !push_capped(&mut out, &mut total_bytes, resolve_command_arg(val, cmd))
@@ -309,14 +401,16 @@ pub fn extract_command_paths(cmd: &ParsedCommand, fallback_cwd: &str) -> Vec<Str
     let mut total_bytes = 0usize;
     for item in extract_command_paths_checked(cmd) {
         match item {
-            ExtractedPath::Resolved(p) => {
-                if out.len() >= MAX_COMMAND_PATH_ARGS
-                    || total_bytes.saturating_add(p.len()) > MAX_COMMAND_PATH_BYTES
-                {
-                    break;
+            ExtractedPath::Resolved { lexical, canonical } => {
+                for p in std::iter::once(lexical).chain(canonical) {
+                    if out.len() >= MAX_COMMAND_PATH_ARGS
+                        || total_bytes.saturating_add(p.len()) > MAX_COMMAND_PATH_BYTES
+                    {
+                        return out;
+                    }
+                    total_bytes = total_bytes.saturating_add(p.len());
+                    out.push(p);
                 }
-                total_bytes = total_bytes.saturating_add(p.len());
-                out.push(p);
             }
             ExtractedPath::UnresolvedExpansion(raw) => {
                 let cwd = cmd.cwd.as_deref().unwrap_or(fallback_cwd);
@@ -344,9 +438,9 @@ pub fn extract_all_paths(request: &HookRequest, parsed: Option<&ParseResult>) ->
         }
         for redir in &res.redirects {
             if let Some(cwd) = redir.cwd.as_deref() {
-                out.push(resolve_path(&redir.target, cwd));
+                push_resolved_path(&mut out, &redir.target, cwd);
             } else if path::is_abs(&path::expanduser(&redir.target)) {
-                out.push(resolve_path(&redir.target, ""));
+                push_resolved_path(&mut out, &redir.target, "");
             }
         }
     }
@@ -549,6 +643,15 @@ pub fn check_secret_read(
             let Some(raw_head) = cmd.seg.first() else {
                 continue;
             };
+            if has_unresolved_shell_expansion(raw_head) {
+                return Some(GuardHit {
+                    guard: "secret_read",
+                    action: cfg.action,
+                    reason: format!(
+                        "dynamic or unresolved command head '{raw_head}' is blocked by secret_read"
+                    ),
+                });
+            }
             let head = path::basename(raw_head);
             if !SECRET_READ_COMMANDS.contains(&head.as_str()) {
                 continue;
@@ -570,19 +673,21 @@ pub fn check_secret_read(
             };
             for candidate in candidates {
                 match candidate {
-                    ExtractedPath::Resolved(p) => {
-                        if let Some(pat) = match_any_glob(&p, &cfg.patterns, true) {
-                            let reason = cfg.reason.clone().unwrap_or_else(|| {
-                                format!(
-                                    "reading sensitive file '{p}' via '{head}' is blocked by secret_read (matched '{}')",
-                                    pat.raw
-                                )
-                            });
-                            return Some(GuardHit {
-                                guard: "secret_read",
-                                action: cfg.action,
-                                reason,
-                            });
+                    ExtractedPath::Resolved { lexical, canonical } => {
+                        for p in std::iter::once(lexical.as_str()).chain(canonical.as_deref()) {
+                            if let Some(pat) = match_any_glob(p, &cfg.patterns, true) {
+                                let reason = cfg.reason.clone().unwrap_or_else(|| {
+                                    format!(
+                                        "reading sensitive file '{p}' via '{head}' is blocked by secret_read (matched '{}')",
+                                        pat.raw
+                                    )
+                                });
+                                return Some(GuardHit {
+                                    guard: "secret_read",
+                                    action: cfg.action,
+                                    reason,
+                                });
+                            }
                         }
                     }
                     ExtractedPath::UnresolvedExpansion(raw) => {
@@ -621,19 +726,21 @@ pub fn check_secret_read(
                 continue;
             }
             match resolve_redirect_target(&redir.target, redir.cwd.as_deref()) {
-                ExtractedPath::Resolved(p) => {
-                    if let Some(pat) = match_any_glob(&p, &cfg.patterns, true) {
-                        let reason = cfg.reason.clone().unwrap_or_else(|| {
-                            format!(
-                                "reading sensitive file '{p}' via input redirection is blocked by secret_read (matched '{}')",
-                                pat.raw
-                            )
-                        });
-                        return Some(GuardHit {
-                            guard: "secret_read",
-                            action: cfg.action,
-                            reason,
-                        });
+                ExtractedPath::Resolved { lexical, canonical } => {
+                    for p in std::iter::once(lexical.as_str()).chain(canonical.as_deref()) {
+                        if let Some(pat) = match_any_glob(p, &cfg.patterns, true) {
+                            let reason = cfg.reason.clone().unwrap_or_else(|| {
+                                format!(
+                                    "reading sensitive file '{p}' via input redirection is blocked by secret_read (matched '{}')",
+                                    pat.raw
+                                )
+                            });
+                            return Some(GuardHit {
+                                guard: "secret_read",
+                                action: cfg.action,
+                                reason,
+                            });
+                        }
                     }
                 }
                 ExtractedPath::UnresolvedExpansion(raw) => {
@@ -665,6 +772,12 @@ pub fn check_secret_read(
 /// Extract destination paths mutated by `cp` or `rsync`, with fail-closed expansion
 /// and unknown-`cwd` tracking.
 fn extract_copy_destinations_checked(cmd: &ParsedCommand) -> Vec<ExtractedPath> {
+    let head = cmd
+        .seg
+        .first()
+        .map(|s| path::basename(s))
+        .unwrap_or_default();
+    let is_cp = head == "cp";
     let mut out = Vec::new();
     let mut total_bytes = 0usize;
     let mut positional: Vec<ExtractedPath> = Vec::new();
@@ -679,7 +792,7 @@ fn extract_copy_destinations_checked(cmd: &ParsedCommand) -> Vec<ExtractedPath> 
             continue;
         }
         if !after_double_dash && arg.starts_with('-') {
-            if arg == "-t" || arg == "--target-directory" {
+            if (is_cp && is_separate_target_dir_flag(arg)) || arg == "--target-directory" {
                 if let Some(target) = cmd.seg.get(i + 1) {
                     if !push_capped(&mut out, &mut total_bytes, resolve_command_arg(target, cmd)) {
                         return out;
@@ -687,10 +800,16 @@ fn extract_copy_destinations_checked(cmd: &ParsedCommand) -> Vec<ExtractedPath> 
                     i += 2;
                     continue;
                 }
-            } else if let Some(target) = arg.strip_prefix("--target-directory=")
-                && !target.is_empty()
-                && !push_capped(&mut out, &mut total_bytes, resolve_command_arg(target, cmd))
-            {
+            } else if let Some(target) = if is_cp {
+                extract_attached_target_dir(arg)
+            } else {
+                arg.strip_prefix("--target-directory=")
+                    .filter(|t| !t.is_empty())
+            } && !push_capped(
+                &mut out,
+                &mut total_bytes,
+                resolve_command_arg(target, cmd),
+            ) {
                 return out;
             }
             i += 1;
@@ -801,6 +920,15 @@ pub fn check_protected_paths(
             let Some(raw_head) = cmd.seg.first() else {
                 continue;
             };
+            if has_unresolved_shell_expansion(raw_head) {
+                return Some(GuardHit {
+                    guard: "protected_paths",
+                    action: cfg.action,
+                    reason: format!(
+                        "dynamic or unresolved command head '{raw_head}' is blocked by protected_paths"
+                    ),
+                });
+            }
             let head = path::basename(raw_head);
             let check_ancestors = is_destructive_tree_op(&head, &cmd.seg);
 
@@ -829,32 +957,35 @@ pub fn check_protected_paths(
 
             for target in targets {
                 match target {
-                    ExtractedPath::Resolved(p) => {
-                        if let Some(pat) = match_any_glob(&p, &cfg.paths, true) {
-                            let reason = cfg.reason.clone().unwrap_or_else(|| {
-                                format!(
-                                    "modifying protected path '{p}' via '{head}' is blocked by protected_paths (matched '{}')",
-                                    pat.raw
-                                )
-                            });
-                            return Some(GuardHit {
-                                guard: "protected_paths",
-                                action: cfg.action,
-                                reason,
-                            });
-                        }
-                        if check_ancestors && let Some(pat) = match_any_ancestor(&p, &cfg.paths) {
-                            let reason = cfg.reason.clone().unwrap_or_else(|| {
-                                format!(
-                                    "destructive operation on ancestor '{p}' via '{head}' affects protected path '{}' (blocked by protected_paths)",
-                                    pat.raw
-                                )
-                            });
-                            return Some(GuardHit {
-                                guard: "protected_paths",
-                                action: cfg.action,
-                                reason,
-                            });
+                    ExtractedPath::Resolved { lexical, canonical } => {
+                        for p in std::iter::once(lexical.as_str()).chain(canonical.as_deref()) {
+                            if let Some(pat) = match_any_glob(p, &cfg.paths, true) {
+                                let reason = cfg.reason.clone().unwrap_or_else(|| {
+                                    format!(
+                                        "modifying protected path '{p}' via '{head}' is blocked by protected_paths (matched '{}')",
+                                        pat.raw
+                                    )
+                                });
+                                return Some(GuardHit {
+                                    guard: "protected_paths",
+                                    action: cfg.action,
+                                    reason,
+                                });
+                            }
+                            if check_ancestors && let Some(pat) = match_any_ancestor(p, &cfg.paths)
+                            {
+                                let reason = cfg.reason.clone().unwrap_or_else(|| {
+                                    format!(
+                                        "destructive operation on ancestor '{p}' via '{head}' affects protected path '{}' (blocked by protected_paths)",
+                                        pat.raw
+                                    )
+                                });
+                                return Some(GuardHit {
+                                    guard: "protected_paths",
+                                    action: cfg.action,
+                                    reason,
+                                });
+                            }
                         }
                     }
                     ExtractedPath::UnresolvedExpansion(raw) => {
@@ -893,19 +1024,21 @@ pub fn check_protected_paths(
                 continue;
             }
             match resolve_redirect_target(&redir.target, redir.cwd.as_deref()) {
-                ExtractedPath::Resolved(p) => {
-                    if let Some(pat) = match_any_glob(&p, &cfg.paths, true) {
-                        let reason = cfg.reason.clone().unwrap_or_else(|| {
-                            format!(
-                                "writing to protected path '{p}' via shell redirection is blocked by protected_paths (matched '{}')",
-                                pat.raw
-                            )
-                        });
-                        return Some(GuardHit {
-                            guard: "protected_paths",
-                            action: cfg.action,
-                            reason,
-                        });
+                ExtractedPath::Resolved { lexical, canonical } => {
+                    for p in std::iter::once(lexical.as_str()).chain(canonical.as_deref()) {
+                        if let Some(pat) = match_any_glob(p, &cfg.paths, true) {
+                            let reason = cfg.reason.clone().unwrap_or_else(|| {
+                                format!(
+                                    "writing to protected path '{p}' via shell redirection is blocked by protected_paths (matched '{}')",
+                                    pat.raw
+                                )
+                            });
+                            return Some(GuardHit {
+                                guard: "protected_paths",
+                                action: cfg.action,
+                                reason,
+                            });
+                        }
                     }
                 }
                 ExtractedPath::UnresolvedExpansion(raw) => {
