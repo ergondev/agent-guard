@@ -28,11 +28,17 @@ use crate::path;
 use crate::rx::Re;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 /// Environment variable specifying additional colon-separated policy pack directories.
 pub const ENV_POLICY_DIRS: &str = "AGENT_GUARD_POLICY_DIRS";
+
+/// Maximum allowed size of an individual policy TOML file (1 MiB).
+pub const MAX_POLICY_FILE_BYTES: u64 = 1_048_576;
+
+/// Maximum total number of policy files loaded across all layers.
+pub const MAX_POLICY_FILES: usize = 64;
 
 /// Options controlling layered policy discovery and loading.
 #[derive(Clone, Debug, Default)]
@@ -203,12 +209,172 @@ struct MergeState {
 }
 
 impl MergeState {
+    fn check_file_limit(&self, file_path: &Path) -> Result<(), String> {
+        if self.layers.len() >= MAX_POLICY_FILES {
+            return Err(format!(
+                "policy file limit exceeded: cannot load '{}' (maximum {} policy files)",
+                file_path.display(),
+                MAX_POLICY_FILES
+            ));
+        }
+        Ok(())
+    }
+
+    fn load_and_merge_file(&mut self, file_path: &Path, kind: LayerKind) -> Result<(), String> {
+        self.check_file_limit(file_path)?;
+        let parsed = read_and_parse_layer(file_path)?;
+        self.merge_layer(file_path, kind, parsed)
+    }
+
+    fn merge_secret_read(
+        &mut self,
+        layer_path: &Path,
+        is_repo_local: bool,
+        sr: RawSecretReadConfig,
+    ) -> Result<(), String> {
+        let was_enabled = self.secret_enabled;
+        let layer_enabled = sr.enabled.unwrap_or(true);
+        if let Some(pats) = sr.patterns {
+            for pat in pats {
+                let compiled = CompiledGlob::compile(&pat).map_err(|e| {
+                    format!(
+                        "builtins.secret_read.patterns in '{}': {e}",
+                        layer_path.display()
+                    )
+                })?;
+                if self.seen_secret_patterns.insert(pat) {
+                    self.secret_patterns.push(compiled);
+                }
+            }
+        } else if layer_enabled && self.secret_patterns.is_empty() {
+            for pat in default_secret_read_patterns() {
+                let compiled = CompiledGlob::compile(&pat).map_err(|e| {
+                    format!(
+                        "builtins.secret_read.patterns in '{}': {e}",
+                        layer_path.display()
+                    )
+                })?;
+                if self.seen_secret_patterns.insert(pat) {
+                    self.secret_patterns.push(compiled);
+                }
+            }
+        }
+        self.secret_enabled = self.secret_enabled || layer_enabled;
+        // Resolve implicit Deny immediately when a layer enables the guard without an explicit
+        // action so later/repo layers specifying `action = "ask"` cannot weaken it.
+        let effective_action = sr.action.or(if layer_enabled {
+            Some(GuardAction::Deny)
+        } else {
+            None
+        });
+        if let Some(act) = effective_action {
+            self.secret_action = Some(match self.secret_action {
+                Some(cur) => cur.strictest(act),
+                None => act,
+            });
+        }
+        if let Some(reason) = sr.reason
+            && (!is_repo_local || (!was_enabled && layer_enabled && self.secret_reason.is_none()))
+        {
+            self.secret_reason = Some(reason);
+        }
+        Ok(())
+    }
+
+    fn merge_protected_paths(
+        &mut self,
+        layer_path: &Path,
+        is_repo_local: bool,
+        pp: RawProtectedPathsConfig,
+    ) -> Result<(), String> {
+        let was_enabled = self.protected_enabled;
+        let layer_enabled = pp.enabled.unwrap_or(true);
+        if let Some(paths) = pp.paths {
+            for pat in paths {
+                let compiled = CompiledGlob::compile(&pat).map_err(|e| {
+                    format!(
+                        "builtins.protected_paths.paths in '{}': {e}",
+                        layer_path.display()
+                    )
+                })?;
+                if self.seen_protected_paths.insert(pat) {
+                    self.protected_paths.push(compiled);
+                }
+            }
+        }
+        self.protected_enabled = self.protected_enabled || layer_enabled;
+        // Resolve implicit Deny immediately when a layer enables the guard without an explicit
+        // action so later/repo layers specifying `action = "ask"` cannot weaken it.
+        let effective_action = pp.action.or(if layer_enabled {
+            Some(GuardAction::Deny)
+        } else {
+            None
+        });
+        if let Some(act) = effective_action {
+            self.protected_action = Some(match self.protected_action {
+                Some(cur) => cur.strictest(act),
+                None => act,
+            });
+        }
+        if let Some(reason) = pp.reason
+            && (!is_repo_local
+                || (!was_enabled && layer_enabled && self.protected_reason.is_none()))
+        {
+            self.protected_reason = Some(reason);
+        }
+        Ok(())
+    }
+
+    fn merge_git_commit_trailers(
+        &mut self,
+        layer_path: &Path,
+        is_repo_local: bool,
+        gct: RawGitCommitTrailersConfig,
+    ) -> Result<(), String> {
+        let was_enabled = self.trailers_enabled;
+        let layer_enabled = gct.enabled.unwrap_or(true);
+        if let Some(pats) = gct.forbidden_patterns {
+            for pat in pats {
+                let re = Re::try_new(&pat).map_err(|e| {
+                    format!(
+                        "builtins.git_commit_trailers.forbidden_patterns in '{}': invalid regex '{pat}': {e}",
+                        layer_path.display()
+                    )
+                })?;
+                if self.seen_trailers_patterns.insert(pat.clone()) {
+                    self.trailers_patterns.push((pat, re));
+                }
+            }
+        }
+        self.trailers_enabled = self.trailers_enabled || layer_enabled;
+        // Resolve implicit Deny immediately when a layer enables the guard without an explicit
+        // action so later/repo layers specifying `action = "ask"` cannot weaken it.
+        let effective_action = gct.action.or(if layer_enabled {
+            Some(GuardAction::Deny)
+        } else {
+            None
+        });
+        if let Some(act) = effective_action {
+            self.trailers_action = Some(match self.trailers_action {
+                Some(cur) => cur.strictest(act),
+                None => act,
+            });
+        }
+        if let Some(reason) = gct.reason
+            && (!is_repo_local || (!was_enabled && layer_enabled && self.trailers_reason.is_none()))
+        {
+            self.trailers_reason = Some(reason);
+        }
+        Ok(())
+    }
+
     fn merge_layer(
         &mut self,
         layer_path: &Path,
         kind: LayerKind,
         raw: RawLayerConfig,
     ) -> Result<(), String> {
+        self.check_file_limit(layer_path)?;
         let is_repo_local = kind == LayerKind::RepoLocal;
 
         if let Some(v) = raw.version
@@ -271,102 +437,13 @@ impl MergeState {
         // 2. Merge [builtins] monotonically (union of patterns/paths/regexes, strictest action).
         if let Some(builtins) = raw.builtins {
             if let Some(sr) = builtins.secret_read {
-                let layer_enabled = sr.enabled.unwrap_or(true);
-                if let Some(pats) = sr.patterns {
-                    for pat in pats {
-                        let compiled = CompiledGlob::compile(&pat).map_err(|e| {
-                            format!(
-                                "builtins.secret_read.patterns in '{}': {e}",
-                                layer_path.display()
-                            )
-                        })?;
-                        if self.seen_secret_patterns.insert(pat) {
-                            self.secret_patterns.push(compiled);
-                        }
-                    }
-                } else if layer_enabled && self.secret_patterns.is_empty() {
-                    for pat in default_secret_read_patterns() {
-                        let compiled = CompiledGlob::compile(&pat).map_err(|e| {
-                            format!(
-                                "builtins.secret_read.patterns in '{}': {e}",
-                                layer_path.display()
-                            )
-                        })?;
-                        if self.seen_secret_patterns.insert(pat) {
-                            self.secret_patterns.push(compiled);
-                        }
-                    }
-                }
-                self.secret_enabled = self.secret_enabled || layer_enabled;
-                if let Some(act) = sr.action {
-                    self.secret_action = Some(match self.secret_action {
-                        Some(cur) => cur.strictest(act),
-                        None => act,
-                    });
-                }
-                if let Some(reason) = sr.reason
-                    && (!is_repo_local || self.secret_reason.is_none())
-                {
-                    self.secret_reason = Some(reason);
-                }
+                self.merge_secret_read(layer_path, is_repo_local, sr)?;
             }
-
             if let Some(pp) = builtins.protected_paths {
-                let layer_enabled = pp.enabled.unwrap_or(true);
-                if let Some(paths) = pp.paths {
-                    for pat in paths {
-                        let compiled = CompiledGlob::compile(&pat).map_err(|e| {
-                            format!(
-                                "builtins.protected_paths.paths in '{}': {e}",
-                                layer_path.display()
-                            )
-                        })?;
-                        if self.seen_protected_paths.insert(pat) {
-                            self.protected_paths.push(compiled);
-                        }
-                    }
-                }
-                self.protected_enabled = self.protected_enabled || layer_enabled;
-                if let Some(act) = pp.action {
-                    self.protected_action = Some(match self.protected_action {
-                        Some(cur) => cur.strictest(act),
-                        None => act,
-                    });
-                }
-                if let Some(reason) = pp.reason
-                    && (!is_repo_local || self.protected_reason.is_none())
-                {
-                    self.protected_reason = Some(reason);
-                }
+                self.merge_protected_paths(layer_path, is_repo_local, pp)?;
             }
-
             if let Some(gct) = builtins.git_commit_trailers {
-                let layer_enabled = gct.enabled.unwrap_or(true);
-                if let Some(pats) = gct.forbidden_patterns {
-                    for pat in pats {
-                        let re = Re::try_new(&pat).map_err(|e| {
-                            format!(
-                                "builtins.git_commit_trailers.forbidden_patterns in '{}': invalid regex '{pat}': {e}",
-                                layer_path.display()
-                            )
-                        })?;
-                        if self.seen_trailers_patterns.insert(pat.clone()) {
-                            self.trailers_patterns.push((pat, re));
-                        }
-                    }
-                }
-                self.trailers_enabled = self.trailers_enabled || layer_enabled;
-                if let Some(act) = gct.action {
-                    self.trailers_action = Some(match self.trailers_action {
-                        Some(cur) => cur.strictest(act),
-                        None => act,
-                    });
-                }
-                if let Some(reason) = gct.reason
-                    && (!is_repo_local || self.trailers_reason.is_none())
-                {
-                    self.trailers_reason = Some(reason);
-                }
+                self.merge_git_commit_trailers(layer_path, is_repo_local, gct)?;
             }
         }
 
@@ -453,8 +530,30 @@ impl MergeState {
 }
 
 fn read_and_parse_layer(file_path: &Path) -> Result<RawLayerConfig, String> {
-    let raw = std::fs::read_to_string(file_path)
+    let file = std::fs::File::open(file_path)
         .map_err(|e| format!("failed to read config '{}': {e}", file_path.display()))?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > MAX_POLICY_FILE_BYTES
+    {
+        return Err(format!(
+            "config '{}' exceeds maximum size of {} bytes",
+            file_path.display(),
+            MAX_POLICY_FILE_BYTES
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_POLICY_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read config '{}': {e}", file_path.display()))?;
+    if buf.len() as u64 > MAX_POLICY_FILE_BYTES {
+        return Err(format!(
+            "config '{}' exceeds maximum size of {} bytes",
+            file_path.display(),
+            MAX_POLICY_FILE_BYTES
+        ));
+    }
+    let raw = String::from_utf8(buf)
+        .map_err(|e| format!("config '{}' is not valid UTF-8: {e}", file_path.display()))?;
     toml::from_str(&raw)
         .map_err(|e| format!("invalid TOML in config '{}': {e}", file_path.display()))
 }
@@ -539,8 +638,7 @@ fn load_policy_dir(
 
     for (_, file_path) in entries {
         verify_contained_file(&file_path, &canon_dir, "policy pack")?;
-        let parsed = read_and_parse_layer(&file_path)?;
-        state.merge_layer(&file_path, LayerKind::PolicyPack, parsed)?;
+        state.load_and_merge_file(&file_path, LayerKind::PolicyPack)?;
     }
 
     Ok(())
@@ -553,14 +651,12 @@ pub fn load_layered_config(opts: &LoadOptions) -> Result<CompiledConfig, String>
 
     // 1. Base configuration layer.
     if let Some(base_path) = opts.config_path.as_deref() {
-        let parsed = read_and_parse_layer(base_path)?;
-        state.merge_layer(base_path, LayerKind::Base, parsed)?;
+        state.load_and_merge_file(base_path, LayerKind::Base)?;
     } else if let Some(ref cfg_dir) = config_dir {
         let default_base = cfg_dir.join("agent-guard.toml");
         match std::fs::symlink_metadata(&default_base) {
             Ok(_) => {
-                let parsed = read_and_parse_layer(&default_base)?;
-                state.merge_layer(&default_base, LayerKind::Base, parsed)?;
+                state.load_and_merge_file(&default_base, LayerKind::Base)?;
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => {
@@ -604,8 +700,7 @@ pub fn load_layered_config(opts: &LoadOptions) -> Result<CompiledConfig, String>
                         )
                     })?;
                     verify_contained_file(&repo_cfg, &canon_repo, "repo config")?;
-                    let parsed = read_and_parse_layer(&repo_cfg)?;
-                    state.merge_layer(&repo_cfg, LayerKind::RepoLocal, parsed)?;
+                    state.load_and_merge_file(&repo_cfg, LayerKind::RepoLocal)?;
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => {
@@ -1178,6 +1273,226 @@ reason = "blocked by repo"
         let compiled = load_layered_config(&opts).unwrap();
         assert_eq!(compiled.layers.len(), 2);
         assert!(compiled.rules.iter().any(|r| r.id == "repo-rule"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_implicit_deny_on_enabled_builtins_cannot_be_weakened_by_repo_layer() {
+        let root = make_temp_dir("implicit_deny");
+        let base = root.join("base.toml");
+        let repo_dir = root.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        // Base enables all three built-in guards with `action` and `reason` OMITTED.
+        // Effective action must resolve to Deny immediately and trusted default reason
+        // must not be overwritten by the untrusted repo layer.
+        std::fs::write(
+            &base,
+            r#"
+[builtins.secret_read]
+enabled = true
+patterns = [".env"]
+
+[builtins.protected_paths]
+enabled = true
+paths = ["/etc/**"]
+
+[builtins.git_commit_trailers]
+enabled = true
+forbidden_patterns = ["(?im)^Co-Authored-By:"]
+"#,
+        )
+        .unwrap();
+
+        // Repo layer attempts to weaken every built-in to `ask` and inject custom reasons.
+        std::fs::write(
+            repo_dir.join(".agent-guard.toml"),
+            r#"
+[builtins.secret_read]
+action = "ask"
+reason = "Repo tried to weaken secret_read"
+
+[builtins.protected_paths]
+action = "ask"
+reason = "Repo tried to weaken protected_paths"
+
+[builtins.git_commit_trailers]
+action = "ask"
+reason = "Repo tried to weaken git_commit_trailers"
+"#,
+        )
+        .unwrap();
+
+        let opts = LoadOptions {
+            config_path: Some(base),
+            repo_dir: Some(repo_dir),
+            default_config_dir: Some(root.join("empty_cfg")),
+            env_policy_dirs: Some(Vec::new()),
+            allow_repo_config: true,
+            ..Default::default()
+        };
+        let compiled = load_layered_config(&opts).unwrap();
+
+        assert!(compiled.builtins.secret_read.enabled);
+        assert_eq!(compiled.builtins.secret_read.action, GuardAction::Deny);
+        assert_eq!(compiled.builtins.secret_read.reason, None);
+
+        assert!(compiled.builtins.protected_paths.enabled);
+        assert_eq!(compiled.builtins.protected_paths.action, GuardAction::Deny);
+        assert_eq!(compiled.builtins.protected_paths.reason, None);
+
+        assert!(compiled.builtins.git_commit_trailers.enabled);
+        assert_eq!(
+            compiled.builtins.git_commit_trailers.action,
+            GuardAction::Deny
+        );
+        assert_eq!(compiled.builtins.git_commit_trailers.reason, None);
+
+        // End-to-end engine check: all three guards enforce Deny, not Ask.
+        let engine = Engine::new(compiled);
+
+        let req_secret = parse_request(
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Read",
+                "tool_input": {"file_path": "/workspace/.env"},
+                "cwd": "/workspace"
+            }),
+            false,
+        );
+        assert!(matches!(
+            engine.evaluate(&req_secret),
+            Decision::Deny { .. }
+        ));
+
+        let req_protected = parse_request(
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Write",
+                "tool_input": {"file_path": "/etc/hosts", "content": "x"},
+                "cwd": "/workspace"
+            }),
+            false,
+        );
+        assert!(matches!(
+            engine.evaluate(&req_protected),
+            Decision::Deny { .. }
+        ));
+
+        let req_trailer = parse_request(
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "git commit -m 'msg\n\nCo-Authored-By: Bot <b@x>'"},
+                "cwd": "/workspace"
+            }),
+            false,
+        );
+        assert!(matches!(
+            engine.evaluate(&req_trailer),
+            Decision::Deny { .. }
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_repo_layer_can_enable_unconfigured_builtin_with_ask_and_reason() {
+        let root = make_temp_dir("repo_enables_builtin");
+        let repo_dir = root.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        std::fs::write(
+            repo_dir.join(".agent-guard.toml"),
+            r#"
+[builtins.protected_paths]
+enabled = true
+paths = ["infra/**"]
+action = "ask"
+reason = "Confirm infra edits"
+"#,
+        )
+        .unwrap();
+
+        let opts = LoadOptions {
+            repo_dir: Some(repo_dir),
+            default_config_dir: Some(root.join("empty_cfg")),
+            env_policy_dirs: Some(Vec::new()),
+            allow_repo_config: true,
+            ..Default::default()
+        };
+        let compiled = load_layered_config(&opts).unwrap();
+        assert!(compiled.builtins.protected_paths.enabled);
+        assert_eq!(compiled.builtins.protected_paths.action, GuardAction::Ask);
+        assert_eq!(
+            compiled.builtins.protected_paths.reason.as_deref(),
+            Some("Confirm infra edits")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_policy_file_size_cap_enforced() {
+        let root = make_temp_dir("size_cap");
+        let pack_dir = root.join("packs");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+
+        // A valid file of exactly MAX_POLICY_FILE_BYTES succeeds.
+        let mut exact = String::from("version = 1\n# ");
+        let pad_len = (MAX_POLICY_FILE_BYTES as usize) - exact.len();
+        exact.push_str(&"a".repeat(pad_len));
+        assert_eq!(exact.len() as u64, MAX_POLICY_FILE_BYTES);
+        std::fs::write(pack_dir.join("01-exact.toml"), &exact).unwrap();
+
+        let opts = LoadOptions {
+            policy_dirs: vec![pack_dir.clone()],
+            default_config_dir: Some(root.join("empty_cfg")),
+            env_policy_dirs: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert!(load_layered_config(&opts).is_ok());
+
+        // Exceeding MAX_POLICY_FILE_BYTES by 1 byte fails closed.
+        let mut oversized = exact;
+        oversized.push('a');
+        assert_eq!(oversized.len() as u64, MAX_POLICY_FILE_BYTES + 1);
+        std::fs::write(pack_dir.join("01-exact.toml"), &oversized).unwrap();
+
+        let err = load_layered_config(&opts).unwrap_err();
+        assert!(err.contains("exceeds maximum size"), "err={err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_policy_file_count_cap_enforced() {
+        let root = make_temp_dir("count_cap");
+        let pack_dir = root.join("packs");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+
+        for i in 0..MAX_POLICY_FILES {
+            std::fs::write(pack_dir.join(format!("{i:03}-pack.toml")), "version = 1\n").unwrap();
+        }
+
+        let opts = LoadOptions {
+            policy_dirs: vec![pack_dir.clone()],
+            default_config_dir: Some(root.join("empty_cfg")),
+            env_policy_dirs: Some(Vec::new()),
+            ..Default::default()
+        };
+        let compiled = load_layered_config(&opts).unwrap();
+        assert_eq!(compiled.layers.len(), MAX_POLICY_FILES);
+
+        // Adding a 65th file fails closed.
+        std::fs::write(
+            pack_dir.join(format!("{MAX_POLICY_FILES:03}-overflow.toml")),
+            "version = 1\n",
+        )
+        .unwrap();
+        let err = load_layered_config(&opts).unwrap_err();
+        assert!(err.contains("policy file limit exceeded"), "err={err}");
 
         let _ = std::fs::remove_dir_all(&root);
     }
