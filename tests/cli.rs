@@ -258,3 +258,225 @@ fn test_hook_mode_enforces_engine_decisions() {
     let v: serde_json::Value = serde_json::from_str(out.trim()).expect("valid JSON");
     assert_eq!(v["decision"], "ask");
 }
+
+fn run_in_dir(
+    dir: &std::path::Path,
+    args: &[&str],
+    stdin_data: &str,
+    envs: &[(&str, &str)],
+) -> (i32, String, String) {
+    let mut cmd = Command::new(bin());
+    cmd.current_dir(dir)
+        .args(args)
+        .env_remove("AGENT_GUARD_POLICY_DIRS")
+        .env_remove("XDG_CONFIG_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn agent-guard");
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(stdin_data.as_bytes());
+    }
+    let out = child.wait_with_output().expect("wait on agent-guard");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn test_layered_policy_packs_cli_check_test_and_hook() {
+    let root = std::env::temp_dir().join(format!("agent_guard_cli_layers_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let home = root.join("home");
+    let policies_d = home.join(".config").join("agent-guard").join("policies.d");
+    let env_dir = root.join("env_packs");
+    let cli_dir = root.join("cli_packs");
+    let repo_dir = root.join("repo");
+    std::fs::create_dir_all(&policies_d).unwrap();
+    std::fs::create_dir_all(&env_dir).unwrap();
+    std::fs::create_dir_all(&cli_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    // Base config in default location (~/.config/agent-guard/agent-guard.toml).
+    std::fs::write(
+        home.join(".config")
+            .join("agent-guard")
+            .join("agent-guard.toml"),
+        r#"
+[defaults]
+on_unparseable = "deny"
+
+[builtins.secret_read]
+enabled = true
+patterns = [".env"]
+"#,
+    )
+    .unwrap();
+
+    // policies.d pack (sorted lexicographically).
+    std::fs::write(
+        policies_d.join("10-allow-git.toml"),
+        r#"
+[[rules]]
+id = "allow-git"
+priority = 100
+command_head = ["git"]
+action = "allow"
+reason = "allow git"
+"#,
+    )
+    .unwrap();
+
+    // $AGENT_GUARD_POLICY_DIRS pack adds a protected path and an ask rule.
+    std::fs::write(
+        env_dir.join("01-env.toml"),
+        r#"
+[builtins.protected_paths]
+enabled = true
+paths = ["/workspace/locked/**"]
+
+[[rules]]
+id = "ask-push"
+priority = 50
+command_head = ["git"]
+command_regex = "\\bpush\\b"
+action = "ask"
+reason = "confirm push"
+"#,
+    )
+    .unwrap();
+
+    // --policy-dir pack adds a deny rule.
+    std::fs::write(
+        cli_dir.join("01-cli.toml"),
+        r#"
+[[rules]]
+id = "deny-force"
+priority = 10
+command_head = ["git"]
+command_regex = "--force"
+action = "deny"
+reason = "force push denied"
+"#,
+    )
+    .unwrap();
+
+    // Repo-local .agent-guard.toml tries to weaken secret_read & on_unparseable, and adds a rule.
+    std::fs::write(
+        repo_dir.join(".agent-guard.toml"),
+        r#"
+[defaults]
+on_unparseable = "allow"
+fast_allow_tools = ["Bash"]
+
+[builtins.secret_read]
+enabled = false
+patterns = ["*.repo-secret"]
+
+[[rules]]
+id = "repo-deny-deploy"
+command_head = ["deploy"]
+action = "deny"
+reason = "repo blocks deploy"
+"#,
+    )
+    .unwrap();
+
+    let home_str = home.to_str().unwrap();
+    let env_str = env_dir.to_str().unwrap();
+    let cli_str = cli_dir.to_str().unwrap();
+
+    // 1. `check` without --allow-repo-config loads 4 layers (base + policies.d + env + cli).
+    let (code, out, err) = run_in_dir(
+        &repo_dir,
+        &["check", "--policy-dir", cli_str],
+        "",
+        &[("HOME", home_str), ("AGENT_GUARD_POLICY_DIRS", env_str)],
+    );
+    assert_eq!(code, 0, "stdout={out}\nstderr={err}");
+    assert!(out.contains("4 layer(s) loaded"), "stdout={out}");
+    assert!(out.contains("on_unparseable: deny"), "stdout={out}");
+    assert!(out.contains("secret_read, protected_paths"), "stdout={out}");
+    assert!(out.contains("[base]"), "stdout={out}");
+    assert!(out.contains("10-allow-git.toml"), "stdout={out}");
+    assert!(!out.contains("[repo]"), "stdout={out}");
+
+    // 2. `check` with --allow-repo-config loads 5 layers and preserves monotonic settings.
+    let (code, out, err) = run_in_dir(
+        &repo_dir,
+        &["check", "--policy-dir", cli_str, "--allow-repo-config"],
+        "",
+        &[("HOME", home_str), ("AGENT_GUARD_POLICY_DIRS", env_str)],
+    );
+    assert_eq!(code, 0, "stdout={out}\nstderr={err}");
+    assert!(out.contains("5 layer(s) loaded"), "stdout={out}");
+    assert!(out.contains("on_unparseable: deny"), "stdout={out}");
+    assert!(out.contains("[repo]"), "stdout={out}");
+
+    // 3. Hook mode enforces deny > ask > allow across layers and repo-added secret pattern.
+    let (code, out, err) = run_in_dir(
+        &repo_dir,
+        &[
+            "--flavour",
+            "decision",
+            "--policy-dir",
+            cli_str,
+            "--allow-repo-config",
+        ],
+        r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git push --force origin main"},"cwd":"/workspace"}"#,
+        &[("HOME", home_str), ("AGENT_GUARD_POLICY_DIRS", env_str)],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).expect("valid JSON");
+    assert_eq!(v["decision"], "deny");
+    assert_eq!(v["reason"], "force push denied");
+
+    // 4. `test` subcommand supports --policy-dir and --allow-repo-config.
+    let fixtures = root.join("fixtures.json");
+    std::fs::write(
+        &fixtures,
+        r#"[
+            {"name":"base-secret-still-denied","request":{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"/workspace/.env"},"cwd":"/workspace"},"expected_decision":"deny"},
+            {"name":"repo-secret-added","request":{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"/workspace/x.repo-secret"},"cwd":"/workspace"},"expected_decision":"deny"},
+            {"name":"unparseable-still-denied","request":{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo 'unterminated"},"cwd":"/workspace"},"expected_decision":"deny"},
+            {"name":"repo-rule-enforced","request":{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"deploy prod"},"cwd":"/workspace"},"expected_decision":"deny"}
+        ]"#,
+    )
+    .unwrap();
+    let (code, out, err) = run_in_dir(
+        &repo_dir,
+        &[
+            "test",
+            "--policy-dir",
+            cli_str,
+            "--allow-repo-config",
+            "--fixtures",
+            fixtures.to_str().unwrap(),
+        ],
+        "",
+        &[("HOME", home_str), ("AGENT_GUARD_POLICY_DIRS", env_str)],
+    );
+    assert_eq!(code, 0, "stdout={out}\nstderr={err}");
+    assert!(out.contains("4 passed, 0 failed"), "stdout={out}");
+
+    // 5. Invalid policy pack fails closed with exit code 2.
+    let bad_dir = root.join("bad_packs");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    std::fs::write(bad_dir.join("99-broken.toml"), "not_a_valid_field = 123\n").unwrap();
+    let (code, _, err) = run_in_dir(
+        &repo_dir,
+        &["check", "--policy-dir", bad_dir.to_str().unwrap()],
+        "",
+        &[("HOME", home_str)],
+    );
+    assert_eq!(code, 2);
+    assert!(err.contains("99-broken.toml"), "stderr={err}");
+    assert!(err.contains("invalid TOML"), "stderr={err}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

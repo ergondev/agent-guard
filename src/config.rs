@@ -11,7 +11,7 @@ use glob::{MatchOptions, Pattern};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Strict glob match options enforcing literal path separators.
 pub const GLOB_MATCH_OPTIONS: MatchOptions = MatchOptions {
@@ -34,6 +34,26 @@ pub enum UnparseableAction {
     Allow,
 }
 
+impl UnparseableAction {
+    /// Strictness rank (`allow < ask < deny`) used for monotonic layer merges.
+    pub fn strictness(self) -> u8 {
+        match self {
+            Self::Allow => 0,
+            Self::Ask => 1,
+            Self::Deny => 2,
+        }
+    }
+
+    /// Return the stricter of `self` and `other` (`deny > ask > allow`).
+    pub fn strictest(self, other: Self) -> Self {
+        if self.strictness() >= other.strictness() {
+            self
+        } else {
+            other
+        }
+    }
+}
+
 impl fmt::Display for UnparseableAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -51,6 +71,52 @@ pub enum GuardAction {
     #[default]
     Deny,
     Ask,
+}
+
+impl GuardAction {
+    /// Strictness rank (`ask < deny`) used for monotonic layer merges.
+    pub fn strictness(self) -> u8 {
+        match self {
+            Self::Ask => 0,
+            Self::Deny => 1,
+        }
+    }
+
+    /// Return the stricter of `self` and `other` (`deny > ask`).
+    pub fn strictest(self, other: Self) -> Self {
+        if self.strictness() >= other.strictness() {
+            self
+        } else {
+            other
+        }
+    }
+}
+
+/// Trust and origin classification of a loaded policy layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerKind {
+    Base,
+    PolicyPack,
+    RepoLocal,
+}
+
+impl fmt::Display for LayerKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Base => f.write_str("base"),
+            Self::PolicyPack => f.write_str("pack"),
+            Self::RepoLocal => f.write_str("repo"),
+        }
+    }
+}
+
+/// Summary metadata for a single loaded policy layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerSummary {
+    pub path: PathBuf,
+    pub kind: LayerKind,
+    pub total_rules: usize,
+    pub enabled_rules: usize,
 }
 
 /// Action emitted by a declarative policy rule when matched.
@@ -114,6 +180,9 @@ pub struct DefaultsConfig {
     /// Safe read-only shell command prefixes that may bypass declarative rules (never built-in guards).
     #[serde(default)]
     pub fast_allow_commands: Vec<String>,
+    /// Explicitly opt in to loading a repo-local `.agent-guard.toml` layer (default: `false`).
+    #[serde(default)]
+    pub load_repo_config: bool,
 }
 
 /// Built-in generic guard toggles and parameters (`[builtins]`).
@@ -492,6 +561,7 @@ pub struct CompiledDefaults {
     pub on_unparseable: UnparseableAction,
     pub fast_allow_tools: Vec<String>,
     pub fast_allow_commands: Vec<Vec<String>>,
+    pub load_repo_config: bool,
 }
 
 /// Compiled `secret_read` built-in guard.
@@ -545,6 +615,8 @@ pub struct CompiledRule {
     pub content_regex: Option<Re>,
     pub action: RuleAction,
     pub reason: String,
+    /// Source layer path where this rule was defined (`None` for inline TOML strings).
+    pub source: Option<PathBuf>,
 }
 
 /// Validated, pre-compiled policy configuration ready for fast evaluation.
@@ -554,6 +626,8 @@ pub struct CompiledConfig {
     pub defaults: CompiledDefaults,
     pub builtins: CompiledBuiltins,
     pub rules: Vec<CompiledRule>,
+    /// Ordered list of policy layers that contributed to this compiled configuration.
+    pub layers: Vec<LayerSummary>,
 }
 
 impl Default for CompiledConfig {
@@ -582,6 +656,7 @@ impl GuardConfig {
             on_unparseable: self.defaults.on_unparseable,
             fast_allow_tools: self.defaults.fast_allow_tools,
             fast_allow_commands,
+            load_repo_config: self.defaults.load_repo_config,
         };
 
         // Compile built-in secret_read.
@@ -636,88 +711,11 @@ impl GuardConfig {
         let mut seen_ids = HashSet::new();
         let mut compiled_rules = Vec::with_capacity(self.rules.len());
         for (idx, rule) in self.rules.into_iter().enumerate() {
-            let id = rule.id.trim().to_string();
-            if id.is_empty() {
-                return Err(format!("rules[{idx}].id must not be empty"));
+            let compiled = compile_rule(rule, idx, None)?;
+            if !seen_ids.insert(compiled.id.clone()) {
+                return Err(format!("duplicate rule id '{}'", compiled.id));
             }
-            if !seen_ids.insert(id.clone()) {
-                return Err(format!("duplicate rule id '{id}'"));
-            }
-
-            let tools = match rule.tools {
-                Some(list) => {
-                    let mut out = Vec::with_capacity(list.len());
-                    for pat in list {
-                        let anchored = format!(r"\A(?:{pat})\z");
-                        let re = Re::try_new(&anchored).map_err(|e| {
-                            format!("rule '{id}' tools: invalid regex '{pat}': {e}")
-                        })?;
-                        out.push(re);
-                    }
-                    Some(out)
-                }
-                None => None,
-            };
-
-            let command_regex = match rule.command_regex {
-                Some(pat) => {
-                    let re = Re::try_new(&pat).map_err(|e| {
-                        format!("rule '{id}' command_regex: invalid regex '{pat}': {e}")
-                    })?;
-                    Some(re)
-                }
-                None => None,
-            };
-
-            let path_globs = match rule.path_globs {
-                Some(list) => {
-                    let mut out = Vec::with_capacity(list.len());
-                    for pat in list {
-                        out.push(
-                            CompiledGlob::compile(&pat)
-                                .map_err(|e| format!("rule '{id}' path_globs: {e}"))?,
-                        );
-                    }
-                    Some(out)
-                }
-                None => None,
-            };
-
-            let path_regex = match rule.path_regex {
-                Some(pat) => {
-                    let re = Re::try_new(&pat).map_err(|e| {
-                        format!("rule '{id}' path_regex: invalid regex '{pat}': {e}")
-                    })?;
-                    Some(re)
-                }
-                None => None,
-            };
-
-            let content_regex = match rule.content_regex {
-                Some(pat) => {
-                    let re = Re::try_new(&pat).map_err(|e| {
-                        format!("rule '{id}' content_regex: invalid regex '{pat}': {e}")
-                    })?;
-                    Some(re)
-                }
-                None => None,
-            };
-
-            compiled_rules.push(CompiledRule {
-                id,
-                description: rule.description,
-                enabled: rule.enabled,
-                priority: rule.priority,
-                events: rule.events,
-                tools,
-                command_head: rule.command_head,
-                command_regex,
-                path_globs,
-                path_regex,
-                content_regex,
-                action: rule.action,
-                reason: rule.reason,
-            });
+            compiled_rules.push(compiled);
         }
 
         // Stable sort by priority descending so higher-priority rules evaluate first,
@@ -733,8 +731,93 @@ impl GuardConfig {
                 git_commit_trailers,
             },
             rules: compiled_rules,
+            layers: Vec::new(),
         })
     }
+}
+
+/// Validate and compile a single [`RuleConfig`] into a [`CompiledRule`].
+pub(crate) fn compile_rule(
+    rule: RuleConfig,
+    idx: usize,
+    source: Option<PathBuf>,
+) -> Result<CompiledRule, String> {
+    let id = rule.id.trim().to_string();
+    if id.is_empty() {
+        return Err(format!("rules[{idx}].id must not be empty"));
+    }
+
+    let tools = match rule.tools {
+        Some(list) => {
+            let mut out = Vec::with_capacity(list.len());
+            for pat in list {
+                let anchored = format!(r"\A(?:{pat})\z");
+                let re = Re::try_new(&anchored)
+                    .map_err(|e| format!("rule '{id}' tools: invalid regex '{pat}': {e}"))?;
+                out.push(re);
+            }
+            Some(out)
+        }
+        None => None,
+    };
+
+    let command_regex = match rule.command_regex {
+        Some(pat) => {
+            let re = Re::try_new(&pat)
+                .map_err(|e| format!("rule '{id}' command_regex: invalid regex '{pat}': {e}"))?;
+            Some(re)
+        }
+        None => None,
+    };
+
+    let path_globs = match rule.path_globs {
+        Some(list) => {
+            let mut out = Vec::with_capacity(list.len());
+            for pat in list {
+                out.push(
+                    CompiledGlob::compile(&pat)
+                        .map_err(|e| format!("rule '{id}' path_globs: {e}"))?,
+                );
+            }
+            Some(out)
+        }
+        None => None,
+    };
+
+    let path_regex = match rule.path_regex {
+        Some(pat) => {
+            let re = Re::try_new(&pat)
+                .map_err(|e| format!("rule '{id}' path_regex: invalid regex '{pat}': {e}"))?;
+            Some(re)
+        }
+        None => None,
+    };
+
+    let content_regex = match rule.content_regex {
+        Some(pat) => {
+            let re = Re::try_new(&pat)
+                .map_err(|e| format!("rule '{id}' content_regex: invalid regex '{pat}': {e}"))?;
+            Some(re)
+        }
+        None => None,
+    };
+
+    Ok(CompiledRule {
+        id,
+        description: rule.description,
+        enabled: rule.enabled,
+        priority: rule.priority,
+        events: rule.events,
+        tools,
+        command_head: rule.command_head,
+        command_regex,
+        path_globs,
+        path_regex,
+        content_regex,
+        action: rule.action,
+        reason: rule.reason,
+        source,
+    })
 }
 
 /// Parse and compile a TOML policy string, rejecting syntax errors, unknown fields,
@@ -751,8 +834,21 @@ pub fn load_config(path: &Path) -> Result<CompiledConfig, String> {
         .map_err(|e| format!("failed to read config '{}': {e}", path.display()))?;
     let cfg: GuardConfig = toml::from_str(&raw)
         .map_err(|e| format!("invalid TOML in config '{}': {e}", path.display()))?;
-    cfg.compile()
-        .map_err(|e| format!("invalid config '{}': {e}", path.display()))
+    let mut compiled = cfg
+        .compile()
+        .map_err(|e| format!("invalid config '{}': {e}", path.display()))?;
+    let total_rules = compiled.rules.len();
+    let enabled_rules = compiled.rules.iter().filter(|r| r.enabled).count();
+    for rule in &mut compiled.rules {
+        rule.source = Some(path.to_path_buf());
+    }
+    compiled.layers.push(LayerSummary {
+        path: path.to_path_buf(),
+        kind: LayerKind::Base,
+        total_rules,
+        enabled_rules,
+    });
+    Ok(compiled)
 }
 
 impl CompiledConfig {

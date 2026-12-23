@@ -10,6 +10,7 @@ pub mod hookgen;
 pub mod install;
 pub mod parse;
 pub mod path;
+pub mod policy_pack;
 pub mod protocol;
 pub mod rx;
 pub mod shlex;
