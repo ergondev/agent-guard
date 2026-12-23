@@ -4,6 +4,15 @@ All notable changes to `agent-guard` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Layered policy pack loader (`policies.d/*.toml`, `$AGENT_GUARD_POLICY_DIRS`, `--policy-dir`, opt-in repo-local `.agent-guard.toml`) with monotonic guard merging and symlink/size/file-count safety limits.
+- External subprocess policy plugin protocol (`[[plugins]]`, protocol v1) with shared wall-clock deadline enforcement, Unix process-group cleanup, and relative-command rejection.
+- Manifest overlay merging (`--manifest-overlay`) for `hookgen` and `install`.
+- Thin-overlay architecture guide (`docs/thin-overlay.md`) with example plugin and manifest overlay files.
+
 ## [0.1.0] - 2026-12-23
 
 ### Added

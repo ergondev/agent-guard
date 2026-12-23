@@ -1,0 +1,18 @@
+{
+  "categories": {
+    "custom_mcp": "Example downstream MCP tool matchers added via manifest overlay."
+  },
+  "providers": {
+    "claude": {
+      "events": {
+        "PreToolUse": [
+          {
+            "category": "custom_mcp",
+            "matcher": "mcp__example__.*",
+            "timeout": 15
+          }
+        ]
+      }
+    }
+  }
+}
