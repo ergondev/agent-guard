@@ -9,6 +9,7 @@ use crate::config::{
 use crate::guards::{self, GuardHit};
 use crate::parse::{self, ParseResult, ParsedCommand};
 use crate::path;
+use crate::plugin::{self, PluginDecision};
 use crate::protocol::{self, Decision, HookRequest};
 use crate::rx::Re;
 use crate::shlex;
@@ -113,8 +114,14 @@ impl Engine {
             }
         }
 
-        // 3. Fast-allow bypass (ONLY when no built-in guard triggered and shell parse succeeded).
-        if !builtin_hit && !is_unparseable && self.matches_fast_allow(request, parsed.as_ref()) {
+        // 3. Fast-allow bypass (ONLY when no built-in guard triggered, shell parse succeeded,
+        // and no enabled external policy plugin matches this request).
+        let has_matching_plugin = self.config.plugins.iter().any(|p| p.matches(request));
+        if !builtin_hit
+            && !is_unparseable
+            && !has_matching_plugin
+            && self.matches_fast_allow(request, parsed.as_ref())
+        {
             return Decision::Allow;
         }
 
@@ -153,7 +160,45 @@ impl Engine {
             }
         }
 
-        // 5. Deterministic precedence: deny > ask > allow (with collected context on allow).
+        // 5. Evaluate matching external subprocess policy plugins.
+        if has_matching_plugin {
+            match plugin::build_plugin_payload(request, parsed.as_ref()) {
+                Ok(payload) => {
+                    for plugin in &self.config.plugins {
+                        if !plugin.matches(request) {
+                            continue;
+                        }
+                        match plugin::evaluate_plugin(plugin, &payload) {
+                            PluginDecision::Deny { reason, context } => {
+                                record_deny(&mut deny_reason, reason);
+                                if let Some(ctx) = context {
+                                    contexts.push(ctx);
+                                }
+                            }
+                            PluginDecision::Ask { reason, context } => {
+                                record_ask(&mut ask_reason, reason);
+                                if let Some(ctx) = context {
+                                    contexts.push(ctx);
+                                }
+                            }
+                            PluginDecision::Context { context } => {
+                                contexts.push(context);
+                            }
+                            PluginDecision::Allow { context } => {
+                                if let Some(ctx) = context {
+                                    contexts.push(ctx);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    record_ask(&mut ask_reason, err);
+                }
+            }
+        }
+
+        // 6. Deterministic precedence: deny > ask > allow (with collected context on allow).
         if let Some(reason) = deny_reason {
             Decision::Deny { reason }
         } else if let Some(reason) = ask_reason {
