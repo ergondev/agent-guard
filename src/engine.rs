@@ -160,20 +160,34 @@ impl Engine {
             }
         }
 
-        // 5. Evaluate matching external subprocess policy plugins.
+        // Short-circuit before spawning external plugins if a built-in guard or declarative rule
+        // already denied this call: no plugin can override a deny, and skipping plugins ensures
+        // a slow or hanging plugin can never risk losing an existing deny.
+        if let Some(reason) = deny_reason {
+            return Decision::Deny { reason };
+        }
+
+        // 5. Evaluate matching external subprocess policy plugins within a shared wall-clock budget.
         if has_matching_plugin {
+            let plugin_budget_deadline = std::time::Instant::now()
+                + std::time::Duration::from_millis(plugin::MAX_TOTAL_PLUGIN_BUDGET_MS);
             match plugin::build_plugin_payload(request, parsed.as_ref()) {
                 Ok(payload) => {
                     for plugin in &self.config.plugins {
                         if !plugin.matches(request) {
                             continue;
                         }
-                        match plugin::evaluate_plugin(plugin, &payload) {
+                        match plugin::evaluate_plugin_with_deadline(
+                            plugin,
+                            &payload,
+                            plugin_budget_deadline,
+                        ) {
                             PluginDecision::Deny { reason, context } => {
                                 record_deny(&mut deny_reason, reason);
                                 if let Some(ctx) = context {
                                     contexts.push(ctx);
                                 }
+                                break;
                             }
                             PluginDecision::Ask { reason, context } => {
                                 record_ask(&mut ask_reason, reason);

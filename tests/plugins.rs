@@ -556,3 +556,157 @@ command = "{}"
         }
     );
 }
+
+#[test]
+fn test_plugin_rejects_relative_command_paths_and_excessive_timeout() {
+    for bad in ["./evil", "../evil", "scripts/plugin.sh", ".", ".."] {
+        let toml = format!(
+            r#"
+[[plugins]]
+id = "rel"
+command = "{bad}"
+"#
+        );
+        let err = Engine::from_toml(&toml)
+            .err()
+            .expect("relative plugin command must fail");
+        assert!(
+            err.contains("relative paths are not allowed"),
+            "expected relative-path error for '{bad}', got: {err}"
+        );
+    }
+
+    // Bare PATH executable name and absolute path must still be accepted.
+    assert!(
+        Engine::from_toml(
+            r#"
+[[plugins]]
+id = "bare"
+command = "my-policy-plugin"
+"#
+        )
+        .is_ok()
+    );
+    assert!(
+        Engine::from_toml(
+            r#"
+[[plugins]]
+id = "abs"
+command = "/usr/local/bin/my-policy-plugin"
+"#
+        )
+        .is_ok()
+    );
+
+    // Timeout above MAX_PLUGIN_TIMEOUT_MS (10_000) is rejected.
+    let err = Engine::from_toml(
+        r#"
+[[plugins]]
+id = "too-slow"
+command = "my-policy-plugin"
+timeout_ms = 15000
+"#,
+    )
+    .err()
+    .expect("excessive timeout_ms must fail");
+    assert!(err.contains("timeout_ms"), "err={err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_plugin_background_descendant_holding_stdout_does_not_hang() {
+    let tmp = TempDir::new("bg_descendant");
+    let script = write_executable(
+        tmp.path(),
+        "bg.sh",
+        "#!/bin/sh\nsleep 30 &\nprintf '{\"decision\":\"allow\"}\\n'\nexit 0\n",
+    );
+    let eng = Engine::from_toml(&format!(
+        r#"
+[[plugins]]
+id = "bg-leak"
+command = "{}"
+timeout_ms = 200
+on_error = "deny"
+"#,
+        script.display()
+    ))
+    .unwrap();
+
+    let started = Instant::now();
+    let dec = eval_req(
+        &eng,
+        json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo hi"},
+            "cwd": "/workspace"
+        }),
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed.as_millis() < 3000,
+        "background descendant caused hang: {elapsed:?}"
+    );
+    match dec {
+        Decision::Deny { reason } => assert!(reason.contains("timed out"), "reason={reason}"),
+        other => panic!("expected Deny on stdout-holding descendant timeout, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_existing_rule_deny_short_circuits_before_plugins() {
+    let tmp = TempDir::new("short_circuit");
+    let marker = tmp.path().join("plugin_ran");
+    let script = write_executable(
+        tmp.path(),
+        "marker.sh",
+        &format!(
+            "#!/bin/sh\ntouch '{}'\nsleep 5\nprintf '{{\"decision\":\"allow\"}}\\n'\n",
+            marker.display()
+        ),
+    );
+    let eng = Engine::from_toml(&format!(
+        r#"
+[[rules]]
+id = "deny-echo"
+action = "deny"
+tools = ["Bash"]
+command_head = ["echo"]
+reason = "blocked by rule"
+
+[[plugins]]
+id = "slow-marker"
+command = "{}"
+timeout_ms = 5000
+"#,
+        script.display()
+    ))
+    .unwrap();
+
+    let started = Instant::now();
+    let dec = eval_req(
+        &eng,
+        json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo secret"},
+            "cwd": "/workspace"
+        }),
+    );
+    assert_eq!(
+        dec,
+        Decision::Deny {
+            reason: "blocked by rule".into()
+        }
+    );
+    assert!(
+        started.elapsed().as_millis() < 2000,
+        "plugin should not have run after rule deny"
+    );
+    assert!(
+        !marker.exists(),
+        "plugin must not be spawned when an earlier rule already denied"
+    );
+}

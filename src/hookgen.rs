@@ -1030,13 +1030,17 @@ fn validate_subcommand_str(sub: &str) -> bool {
 /// path safety, and shell metacharacter safety on flags/subcommands.
 pub fn validate_manifest(m: &Value) -> Vec<String> {
     let mut problems = Vec::new();
-    if let Some(cmd) = m.get("command").and_then(Value::as_str)
-        && (cmd.trim().is_empty()
+    if let Some(cmd) = m.get("command").and_then(Value::as_str) {
+        let is_abs = std::path::Path::new(cmd).is_absolute();
+        let is_bare = !cmd.contains('/') && !cmd.contains('\\') && cmd != "." && cmd != "..";
+        if cmd.trim().is_empty()
             || has_shell_meta(cmd)
             || cmd.chars().any(|c| c.is_whitespace())
-            || cmd.split('/').any(|seg| seg == ".."))
-    {
-        problems.push(format!("invalid manifest command '{cmd}'"));
+            || cmd.split(['/', '\\']).any(|seg| seg == "..")
+            || (!is_abs && !is_bare)
+        {
+            problems.push(format!("invalid manifest command '{cmd}'"));
+        }
     }
 
     let Some(providers) = m.get("providers").and_then(Value::as_object) else {

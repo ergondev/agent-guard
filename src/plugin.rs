@@ -8,9 +8,11 @@
 //! - Repo-local `.agent-guard.toml` files are NEVER permitted to define or modify
 //!   `[[plugins]]` (enforced by [`crate::policy_pack`]).
 //! - Configured plugin count is capped at [`MAX_PLUGINS`].
-//! - Each plugin execution enforces a hard timeout (`timeout_ms`, default
-//!   [`DEFAULT_PLUGIN_TIMEOUT_MS`], capped at [`MAX_PLUGIN_TIMEOUT_MS`]) and kills
-//!   the child process on expiry so hooks never hang.
+//! - Each plugin execution enforces a hard per-plugin timeout (`timeout_ms`, default
+//!   [`DEFAULT_PLUGIN_TIMEOUT_MS`], capped at [`MAX_PLUGIN_TIMEOUT_MS`]) plus a shared
+//!   total plugin budget ([`MAX_TOTAL_PLUGIN_BUDGET_MS`]) below host hook timeouts,
+//!   isolates each plugin in its own process group on Unix, bounds all pipe reads by the
+//!   deadline, and kills the entire process group on expiry so hooks never hang.
 //! - Plugin stdout is capped at [`MAX_PLUGIN_STDOUT_BYTES`] (256 KiB) and stderr is
 //!   drained with a cap so children cannot exhaust memory or deadlock on full pipes.
 //! - Non-zero exit codes, spawn failures, timeouts, oversized output, and invalid
@@ -24,8 +26,11 @@ use crate::shlex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{Read, Write};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,8 +40,14 @@ pub const PLUGIN_PROTOCOL_VERSION: u32 = 1;
 /// Default execution timeout for a policy plugin (5 seconds).
 pub const DEFAULT_PLUGIN_TIMEOUT_MS: u64 = 5_000;
 
-/// Maximum allowed execution timeout for a policy plugin (30 seconds).
-pub const MAX_PLUGIN_TIMEOUT_MS: u64 = 30_000;
+/// Maximum allowed execution timeout for a single policy plugin (10 seconds).
+///
+/// Kept strictly below the 15 s generated hook timeout and 20 s adapter timeout so
+/// `on_error` always runs before the host harness can time out and fail open.
+pub const MAX_PLUGIN_TIMEOUT_MS: u64 = 10_000;
+
+/// Maximum total wall-clock budget shared across all matching plugins in one hook call (10 seconds).
+pub const MAX_TOTAL_PLUGIN_BUDGET_MS: u64 = 10_000;
 
 /// Maximum bytes read from a plugin's stdout (256 KiB).
 pub const MAX_PLUGIN_STDOUT_BYTES: usize = 262_144;
@@ -79,7 +90,7 @@ pub struct PluginConfig {
     /// Optional tool name filter (exact name or anchored regex).
     #[serde(default)]
     pub tools: Option<Vec<String>>,
-    /// Optional per-invocation timeout in milliseconds (default 5000, max 30000).
+    /// Optional per-invocation timeout in milliseconds (default 5000, max 10000).
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     /// Action taken if the plugin errors, times out, or emits invalid JSON (default `"ask"`).
@@ -147,6 +158,11 @@ pub(crate) fn compile_plugin(
     if command.chars().any(|c| c.is_control() || c == '\0') {
         return Err(format!(
             "plugin '{id}': command must not contain control characters"
+        ));
+    }
+    if !is_safe_plugin_command(&command) {
+        return Err(format!(
+            "plugin '{id}': command '{command}' must be an absolute path or a bare PATH executable name (relative paths are not allowed)"
         ));
     }
 
@@ -338,15 +354,77 @@ fn non_empty_opt(v: Option<String>) -> Option<String> {
     v.filter(|s| !s.trim().is_empty())
 }
 
+fn is_safe_plugin_command(cmd: &str) -> bool {
+    if Path::new(cmd).is_absolute() {
+        return !cmd.split(['/', '\\']).any(|seg| seg == "..");
+    }
+    !cmd.contains('/') && !cmd.contains('\\') && cmd != "." && cmd != ".."
+}
+
+#[cfg(unix)]
+fn signal_process_group_kill(pid: u32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    if let Ok(pgid) = i32::try_from(pid)
+        && pgid > 0
+    {
+        // SAFETY: Each plugin is spawned with `process_group(0)` so `pgid` is its
+        // dedicated process group; sending SIGKILL terminates the child and all descendants.
+        unsafe {
+            let _ = kill(-pgid, SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_process_group_kill(_pid: u32) {}
+
+fn kill_and_reap(child: &mut Child) {
+    signal_process_group_kill(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Apply a plugin's configured `on_error` policy with a diagnostic message.
+pub fn plugin_error_decision(plugin: &CompiledPlugin, detail: String) -> PluginDecision {
+    on_error_decision(plugin, detail)
+}
+
 /// Execute one external policy plugin with capped stdin/stdout/stderr and hard timeout enforcement.
 pub fn evaluate_plugin(plugin: &CompiledPlugin, payload: &[u8]) -> PluginDecision {
-    let mut child = match Command::new(&plugin.command)
-        .args(&plugin.args)
+    let deadline = Instant::now() + Duration::from_millis(plugin.timeout_ms);
+    evaluate_plugin_with_deadline(plugin, payload, deadline)
+}
+
+/// Execute one external policy plugin bounded by both its own `timeout_ms` and `overall_deadline`.
+pub fn evaluate_plugin_with_deadline(
+    plugin: &CompiledPlugin,
+    payload: &[u8],
+    overall_deadline: Instant,
+) -> PluginDecision {
+    let now = Instant::now();
+    if now >= overall_deadline {
+        return on_error_decision(
+            plugin,
+            format!(
+                "plugin '{}' skipped: total plugin time budget ({}ms) exceeded",
+                plugin.id, MAX_TOTAL_PLUGIN_BUDGET_MS
+            ),
+        );
+    }
+    let deadline = (now + Duration::from_millis(plugin.timeout_ms)).min(overall_deadline);
+
+    let mut cmd = Command::new(&plugin.command);
+    cmd.args(&plugin.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             return on_error_decision(
@@ -358,47 +436,83 @@ pub fn evaluate_plugin(plugin: &CompiledPlugin, payload: &[u8]) -> PluginDecisio
             );
         }
     };
+    let child_pid = child.id();
 
     let stdin_handle = child.stdin.take();
     let payload_owned = payload.to_vec();
-    let stdin_thread = thread::spawn(move || {
-        if let Some(mut stdin) = stdin_handle {
-            let _ = stdin.write_all(&payload_owned);
-            let _ = stdin.flush();
-        }
-    });
+    if let Err(e) = thread::Builder::new()
+        .name("plugin-stdin".into())
+        .spawn(move || {
+            if let Some(mut stdin) = stdin_handle {
+                let _ = stdin.write_all(&payload_owned);
+                let _ = stdin.flush();
+            }
+        })
+    {
+        kill_and_reap(&mut child);
+        return on_error_decision(
+            plugin,
+            format!("plugin '{}' failed spawning stdin writer: {e}", plugin.id),
+        );
+    }
 
+    let (stdout_tx, stdout_rx) = mpsc::channel();
     let stdout_handle = child.stdout.take();
-    let stdout_thread = thread::spawn(move || -> Result<(Vec<u8>, bool), String> {
-        let Some(stdout) = stdout_handle else {
-            return Ok((Vec::new(), false));
-        };
-        let mut buf = Vec::new();
-        let limit = (MAX_PLUGIN_STDOUT_BYTES + 1) as u64;
-        stdout
-            .take(limit)
-            .read_to_end(&mut buf)
-            .map_err(|e| e.to_string())?;
-        let oversized = buf.len() > MAX_PLUGIN_STDOUT_BYTES;
-        Ok((buf, oversized))
-    });
+    if let Err(e) = thread::Builder::new()
+        .name("plugin-stdout".into())
+        .spawn(move || {
+            let res = match stdout_handle {
+                None => Ok((Vec::new(), false)),
+                Some(stdout) => {
+                    let mut buf = Vec::new();
+                    let limit = (MAX_PLUGIN_STDOUT_BYTES + 1) as u64;
+                    match stdout.take(limit).read_to_end(&mut buf) {
+                        Ok(_) => {
+                            let oversized = buf.len() > MAX_PLUGIN_STDOUT_BYTES;
+                            Ok((buf, oversized))
+                        }
+                        Err(err) => Err(err.to_string()),
+                    }
+                }
+            };
+            let _ = stdout_tx.send(res);
+        })
+    {
+        kill_and_reap(&mut child);
+        return on_error_decision(
+            plugin,
+            format!("plugin '{}' failed spawning stdout reader: {e}", plugin.id),
+        );
+    }
 
+    let (stderr_tx, stderr_rx) = mpsc::channel();
     let stderr_handle = child.stderr.take();
-    let stderr_thread = thread::spawn(move || -> String {
-        let Some(mut stderr) = stderr_handle else {
-            return String::new();
-        };
-        let mut buf = Vec::new();
-        let _ = stderr
-            .by_ref()
-            .take(MAX_PLUGIN_STDERR_BYTES as u64)
-            .read_to_end(&mut buf);
-        // Drain any remaining stderr without storing it so the child cannot block on a full pipe.
-        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-        String::from_utf8_lossy(&buf).trim().to_string()
-    });
+    if let Err(e) = thread::Builder::new()
+        .name("plugin-stderr".into())
+        .spawn(move || {
+            let text = match stderr_handle {
+                None => String::new(),
+                Some(mut stderr) => {
+                    let mut buf = Vec::new();
+                    let _ = stderr
+                        .by_ref()
+                        .take(MAX_PLUGIN_STDERR_BYTES as u64)
+                        .read_to_end(&mut buf);
+                    // Drain any remaining stderr without storing it so the child cannot block on a full pipe.
+                    let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+                    String::from_utf8_lossy(&buf).trim().to_string()
+                }
+            };
+            let _ = stderr_tx.send(text);
+        })
+    {
+        kill_and_reap(&mut child);
+        return on_error_decision(
+            plugin,
+            format!("plugin '{}' failed spawning stderr reader: {e}", plugin.id),
+        );
+    }
 
-    let deadline = Instant::now() + Duration::from_millis(plugin.timeout_ms);
     let mut poll_ms = 2u64;
     let status = loop {
         match child.try_wait() {
@@ -406,8 +520,7 @@ pub fn evaluate_plugin(plugin: &CompiledPlugin, payload: &[u8]) -> PluginDecisio
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_and_reap(&mut child);
                     break None;
                 }
                 let remaining = deadline.saturating_duration_since(now);
@@ -416,8 +529,7 @@ pub fn evaluate_plugin(plugin: &CompiledPlugin, payload: &[u8]) -> PluginDecisio
                 poll_ms = (poll_ms * 2).min(10);
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_reap(&mut child);
                 return on_error_decision(
                     plugin,
                     format!("plugin '{}' wait error: {e}", plugin.id),
@@ -427,8 +539,6 @@ pub fn evaluate_plugin(plugin: &CompiledPlugin, payload: &[u8]) -> PluginDecisio
     };
 
     let Some(status) = status else {
-        // Do not block on I/O reader threads after timeout: a grandchild process may still
-        // hold inherited stdout/stderr pipes open after the direct child is killed.
         return on_error_decision(
             plugin,
             format!(
@@ -438,11 +548,33 @@ pub fn evaluate_plugin(plugin: &CompiledPlugin, payload: &[u8]) -> PluginDecisio
         );
     };
 
-    let _ = stdin_thread.join();
-    let stdout_res = stdout_thread
-        .join()
-        .unwrap_or_else(|_| Err("stdout reader thread panicked".into()));
-    let stderr_text = stderr_thread.join().unwrap_or_default();
+    let stdout_wait = deadline.saturating_duration_since(Instant::now());
+    let stdout_res = match stdout_rx.recv_timeout(stdout_wait) {
+        Ok(res) => res,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            signal_process_group_kill(child_pid);
+            return on_error_decision(
+                plugin,
+                format!(
+                    "plugin '{}' timed out waiting for stdout to close after {}ms",
+                    plugin.id, plugin.timeout_ms
+                ),
+            );
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            signal_process_group_kill(child_pid);
+            Err("stdout reader thread exited unexpectedly".into())
+        }
+    };
+
+    // Terminate any lingering background descendants in the plugin's process group so
+    // inherited stderr/stdin pipes cannot hang or outlive the hook invocation.
+    signal_process_group_kill(child_pid);
+
+    let stderr_wait = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_millis(100));
+    let stderr_text = stderr_rx.recv_timeout(stderr_wait).unwrap_or_default();
 
     let (stdout_bytes, oversized) = match stdout_res {
         Ok(pair) => pair,
