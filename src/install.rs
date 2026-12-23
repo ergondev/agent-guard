@@ -641,6 +641,10 @@ fn provider_detect_dir(home: &str, rel_config_path: &str) -> String {
 
 /// Execute installation (or dry-run / drift check) against `opts.home`.
 pub fn run(m: &Value, opts: &InstallOptions) -> R<InstallReport> {
+    let problems = hookgen::validate_manifest(m);
+    if !problems.is_empty() {
+        return Err(format!("invalid manifest:\n  {}", problems.join("\n  ")));
+    }
     let home_abs = apath::abspath(&apath::expanduser(&opts.home));
     let home_real = apath::realpath(&home_abs);
     let configured_bin = hookgen::configured_binary(m, &opts.render);
@@ -698,8 +702,12 @@ OPTIONS:
     --only <PROVIDERS>    Comma-separated list of providers to install or check
     --command <PATH>      Path or command for agent-guard binary (default: agent-guard)
     --config <PATH>       Optional guard config file path passed via --config
-    --manifest <PATH>     Custom manifest.json path (default: embedded manifest)
-    -h, --help            Print this help message
+    --manifest <PATH>          Custom manifest.json path (default: embedded manifest)
+    --manifest-overlay <PATH>  Additional manifest overlay JSON file (repeatable)
+    -h, --help                 Print this help message
+
+ENVIRONMENT:
+    AGENT_GUARD_MANIFEST_OVERLAYS   Colon-separated manifest overlay JSON files
 ";
 
 /// CLI entrypoint for `agent-guard install`.
@@ -715,6 +723,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
     let mut only: Vec<String> = Vec::new();
     let mut render = RenderOptions::default();
     let mut manifest: Option<PathBuf> = None;
+    let mut manifest_overlays: Vec<PathBuf> = Vec::new();
 
     let mut it = argv.iter();
     while let Some(a) = it.next() {
@@ -729,7 +738,8 @@ pub fn run_cli(argv: &[String]) -> i32 {
             }
             "--dry-run" => dry_run = true,
             "--check" => check = true,
-            "--home" | "--only" | "--command" | "--config" | "--manifest" => {
+            "--home" | "--only" | "--command" | "--config" | "--manifest"
+            | "--manifest-overlay" => {
                 let Some(val) = inline.or_else(|| it.next().cloned()) else {
                     return usage(&format!("option {flag} requires a value"));
                 };
@@ -745,6 +755,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
                     "--command" => render.command = Some(val),
                     "--config" => render.config = Some(val),
                     "--manifest" => manifest = Some(PathBuf::from(val)),
+                    "--manifest-overlay" => manifest_overlays.push(PathBuf::from(val)),
                     _ => unreachable!(),
                 }
             }
@@ -757,13 +768,22 @@ pub fn run_cli(argv: &[String]) -> i32 {
         return 1;
     }
 
-    let m = match hookgen::load_manifest(manifest.as_deref()) {
+    let mut overlays = hookgen::resolve_env_manifest_overlays();
+    overlays.extend(manifest_overlays);
+    let m = match hookgen::load_manifest_with_overlays(manifest.as_deref(), &overlays) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("agent-guard install: {e}");
             return 1;
         }
     };
+    let manifest_problems = hookgen::validate_manifest(&m);
+    if !manifest_problems.is_empty() {
+        for p in &manifest_problems {
+            eprintln!("agent-guard install: manifest: {p}");
+        }
+        return 1;
+    }
 
     let opts = InstallOptions {
         home,

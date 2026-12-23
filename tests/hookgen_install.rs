@@ -467,3 +467,316 @@ fn test_adapters_syntax_and_hygiene() {
         assert!(status.success(), "node --check failed on opencode adapter");
     }
 }
+
+#[test]
+fn test_hookgen_and_install_manifest_overlay_merging_and_drift() {
+    let tmp = TempHome::new("manifest_overlays");
+
+    // Overlay 1: add a custom category `mcp` across providers, extend claude shell matcher
+    // (including a duplicate `Bash` to verify deduplication), and add a new provider + alias.
+    let ov1 = tmp.path().join("overlay1.json");
+    fs::write(
+        &ov1,
+        r#"{
+  "version": 1,
+  "required_categories": ["mcp"],
+  "categories": {
+    "mcp": "MCP tool invocations."
+  },
+  "providers": {
+    "claude": {
+      "events": {
+        "PreToolUse": [
+          {"category": "shell", "matcher": "Bash|CustomShell", "timeout": 15},
+          {"category": "mcp", "matcher": "mcp__.*", "timeout": 15}
+        ]
+      }
+    },
+    "codex": {
+      "events": {
+        "PreToolUse": [
+          {"category": "mcp", "matcher": "mcp__.*"}
+        ]
+      }
+    },
+    "gemini": {
+      "combined": {
+        "mcp": "mcp_.*"
+      }
+    },
+    "grok": {
+      "combined": {
+        "mcp": "mcp_.*"
+      }
+    },
+    "kimi": {
+      "combined": {
+        "mcp": "mcp_.*"
+      }
+    },
+    "crush": {
+      "combined": {
+        "mcp": "mcp_.*"
+      }
+    },
+    "custom_agent": {
+      "doc": "Custom agent added via overlay.",
+      "format": "grok-json",
+      "flavour": "exit2",
+      "config_path": ".custom-agent/hooks.json",
+      "timeout": 15,
+      "post": {
+        "events": ["PostToolUse"],
+        "matcher": "Shell",
+        "flags": "--hint-only"
+      },
+      "combined": {
+        "shell": "Shell",
+        "file_read": "ReadFile",
+        "file_write": "WriteFile",
+        "mcp": "mcp_.*"
+      }
+    }
+  },
+  "aliases": {
+    "custom": "custom_agent"
+  }
+}"#,
+    )
+    .unwrap();
+
+    // Overlay 2: add another matcher to `claude` mcp category and verify deterministic ordering.
+    let ov2 = tmp.path().join("overlay2.json");
+    fs::write(
+        &ov2,
+        r#"{
+  "providers": {
+    "claude": {
+      "events": {
+        "PreToolUse": [
+          {"category": "mcp", "matcher": "mcp__.*|custom_mcp", "timeout": 20}
+        ]
+      }
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    // 1. `hookgen providers` lists custom_agent.
+    let (code, out, err) = run_cli(&[
+        "hookgen",
+        "providers",
+        "--manifest-overlay",
+        ov1.to_str().unwrap(),
+        "--manifest-overlay",
+        ov2.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("custom_agent"), "stdout:\n{out}");
+
+    // 2. `hookgen render claude` merges and deduplicates matchers deterministically.
+    let (code1, r1, err1) = run_cli(&[
+        "hookgen",
+        "render",
+        "claude",
+        "--manifest-overlay",
+        ov1.to_str().unwrap(),
+        "--manifest-overlay",
+        ov2.to_str().unwrap(),
+    ]);
+    assert_eq!(code1, 0, "stderr: {err1}");
+    let (code2, r2, _) = run_cli(&[
+        "hookgen",
+        "render",
+        "claude",
+        "--manifest-overlay",
+        ov1.to_str().unwrap(),
+        "--manifest-overlay",
+        ov2.to_str().unwrap(),
+    ]);
+    assert_eq!(code2, 0);
+    assert_eq!(r1, r2, "overlay rendering must be deterministic");
+
+    let parsed: Value = serde_json::from_str(&r1).expect("valid claude JSON");
+    let pre = parsed["hooks"]["PreToolUse"].as_array().unwrap();
+    let matchers: Vec<&str> = pre.iter().filter_map(|g| g["matcher"].as_str()).collect();
+    assert!(
+        matchers.contains(&"Bash|CustomShell"),
+        "expected deduped Bash|CustomShell, got {matchers:?}"
+    );
+    assert!(
+        matchers.contains(&"mcp__.*|custom_mcp"),
+        "expected deduped mcp__.*|custom_mcp, got {matchers:?}"
+    );
+
+    // 3. `hookgen render` works with the overlay-defined alias `custom`.
+    let (code_alias, r_alias, err_alias) = run_cli(&[
+        "hookgen",
+        "render",
+        "custom",
+        "--manifest-overlay",
+        ov1.to_str().unwrap(),
+    ]);
+    assert_eq!(code_alias, 0, "stderr: {err_alias}");
+    assert!(r_alias.contains("Shell|ReadFile|WriteFile|mcp_.*"));
+
+    // 4. `install` + `hookgen check` drift detection with overlays and $AGENT_GUARD_MANIFEST_OVERLAYS.
+    let (ic, _, ierr) = run_cli(&[
+        "install",
+        "--home",
+        tmp.str(),
+        "--only",
+        "claude,custom_agent",
+        "--manifest-overlay",
+        ov1.to_str().unwrap(),
+    ]);
+    assert_eq!(ic, 0, "install stderr: {ierr}");
+
+    // Check with ov1 via env var passes (0 drift).
+    let env_check = Command::new(bin())
+        .env(hookgen::ENV_MANIFEST_OVERLAYS, ov1.to_str().unwrap())
+        .args([
+            "hookgen",
+            "check",
+            "--home",
+            tmp.str(),
+            "--only",
+            "claude,custom_agent",
+        ])
+        .output()
+        .expect("run hookgen check with env overlay");
+    assert_eq!(
+        env_check.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&env_check.stderr)
+    );
+
+    // Check with ov1 + ov2 detects drift on claude!
+    let (dc, dout, _) = run_cli(&[
+        "hookgen",
+        "check",
+        "--home",
+        tmp.str(),
+        "--only",
+        "claude",
+        "--manifest-overlay",
+        ov1.to_str().unwrap(),
+        "--manifest-overlay",
+        ov2.to_str().unwrap(),
+    ]);
+    assert_eq!(dc, 1, "expected drift exit 1, stdout:\n{dout}");
+    assert!(dout.contains("out of date"), "stdout:\n{dout}");
+}
+
+#[test]
+fn test_manifest_overlay_and_install_reject_invalid_or_unsafe_manifests() {
+    let tmp = TempHome::new("invalid_overlays");
+
+    // 1. Path traversal in overlay config_path rejected.
+    let bad_path = tmp.path().join("bad_path.json");
+    fs::write(
+        &bad_path,
+        r#"{"providers": {"claude": {"config_path": "../escape.json"}}}"#,
+    )
+    .unwrap();
+    let (c, _, err) = run_cli(&[
+        "hookgen",
+        "render",
+        "claude",
+        "--manifest-overlay",
+        bad_path.to_str().unwrap(),
+    ]);
+    assert_ne!(c, 0);
+    assert!(err.contains("invalid relative config_path"), "stderr={err}");
+
+    // 2. Shell metacharacters in overlay flags rejected.
+    let bad_flags = tmp.path().join("bad_flags.json");
+    fs::write(
+        &bad_flags,
+        r#"{
+  "providers": {
+    "claude": {
+      "events": {
+        "PostToolUse": [
+          {"category": "shell", "matcher": "Bash", "timeout": 10, "flags": "--hint-only; id"}
+        ]
+      }
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let (c, _, err) = run_cli(&[
+        "hookgen",
+        "render",
+        "claude",
+        "--manifest-overlay",
+        bad_flags.to_str().unwrap(),
+    ]);
+    assert_ne!(c, 0);
+    assert!(err.contains("unsafe flags"), "stderr={err}");
+
+    // 3. Shell metacharacters in overlay subcommand rejected.
+    let bad_sub = tmp.path().join("bad_sub.json");
+    fs::write(
+        &bad_sub,
+        r#"{
+  "providers": {
+    "claude": {
+      "session_end": {"subcommand": "session-end && whoami", "timeout": 10}
+    }
+  }
+}"#,
+    )
+    .unwrap();
+    let (c, _, err) = run_cli(&[
+        "hookgen",
+        "render",
+        "claude",
+        "--manifest-overlay",
+        bad_sub.to_str().unwrap(),
+    ]);
+    assert_ne!(c, 0);
+    assert!(
+        err.contains("unsafe session_end.subcommand"),
+        "stderr={err}"
+    );
+
+    // 4. Unknown overlay top-level key rejected.
+    let bad_key = tmp.path().join("bad_key.json");
+    fs::write(&bad_key, r#"{"unknown_section": {}}"#).unwrap();
+    let (c, _, err) = run_cli(&[
+        "hookgen",
+        "providers",
+        "--manifest-overlay",
+        bad_key.to_str().unwrap(),
+    ]);
+    assert_ne!(c, 0);
+    assert!(
+        err.contains("unknown manifest overlay field"),
+        "stderr={err}"
+    );
+
+    // 5. `install --manifest <invalid>` validates manifest and fails closed (PR #3 finding fix).
+    let mut invalid_manifest: Value = serde_json::from_str(hookgen::DEFAULT_MANIFEST_JSON).unwrap();
+    invalid_manifest["providers"]["claude"]["flavour"] = Value::String("exit2; id".into());
+    let bad_manifest_path = tmp.path().join("bad_manifest.json");
+    fs::write(
+        &bad_manifest_path,
+        serde_json::to_string_pretty(&invalid_manifest).unwrap(),
+    )
+    .unwrap();
+    let (c, _, err) = run_cli(&[
+        "install",
+        "--home",
+        tmp.str(),
+        "--only",
+        "claude",
+        "--manifest",
+        bad_manifest_path.to_str().unwrap(),
+    ]);
+    assert_ne!(c, 0);
+    assert!(err.contains("invalid flavour"), "stderr={err}");
+}

@@ -42,8 +42,9 @@ OPTIONS:
     -h, --help            Print this help message
 
 ENVIRONMENT:
-    AGENT_GUARD_DISABLE=1     Disable hook guard checks and fail open
-    AGENT_GUARD_POLICY_DIRS   Colon-separated extra policy pack directories
+    AGENT_GUARD_DISABLE=1          Disable hook guard checks and fail open
+    AGENT_GUARD_POLICY_DIRS        Colon-separated extra policy pack directories
+    AGENT_GUARD_MANIFEST_OVERLAYS  Colon-separated manifest overlay JSON files
 ";
 
 enum Command {

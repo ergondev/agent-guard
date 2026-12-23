@@ -7,10 +7,22 @@
 
 use crate::install;
 use crate::path as apath;
+use crate::protocol::Flavour;
 use crate::rx::Re;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+/// Environment variable specifying colon-separated manifest overlay JSON paths.
+pub const ENV_MANIFEST_OVERLAYS: &str = "AGENT_GUARD_MANIFEST_OVERLAYS";
+
+/// Maximum number of manifest overlays that may be merged in a single invocation.
+pub const MAX_MANIFEST_OVERLAYS: usize = 32;
+
+/// Maximum allowed size of a manifest or overlay JSON file (1 MiB).
+pub const MAX_MANIFEST_BYTES: u64 = 1_048_576;
 
 /// Embedded default manifest compiled into the binary.
 pub const DEFAULT_MANIFEST_JSON: &str = include_str!("../manifest.json");
@@ -45,16 +57,381 @@ pub struct ProviderInfo {
     pub config_path: String,
 }
 
+fn read_capped_json(path: &Path) -> R<Value> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > MAX_MANIFEST_BYTES
+    {
+        return Err(format!(
+            "{}: exceeds maximum size of {MAX_MANIFEST_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if buf.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "{}: exceeds maximum size of {MAX_MANIFEST_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let text =
+        String::from_utf8(buf).map_err(|e| format!("{}: invalid UTF-8: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Resolve overlay paths from `$AGENT_GUARD_MANIFEST_OVERLAYS` (colon-separated on Unix).
+pub fn resolve_env_manifest_overlays() -> Vec<PathBuf> {
+    let Some(raw) = std::env::var_os(ENV_MANIFEST_OVERLAYS) else {
+        return Vec::new();
+    };
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    std::env::split_paths(&raw)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect()
+}
+
 /// Load a manifest from `path`, or parse the embedded default manifest when `path` is `None`.
 pub fn load_manifest(path: Option<&Path>) -> R<Value> {
     match path {
-        Some(p) => {
-            let text = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
-            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))
-        }
+        Some(p) => read_capped_json(p),
         None => serde_json::from_str(DEFAULT_MANIFEST_JSON)
             .map_err(|e| format!("embedded manifest.json: {e}")),
     }
+}
+
+/// Split a regex alternation string on top-level `|` characters (ignoring `|` inside
+/// character classes or parentheses).
+fn split_top_level_pipe(expr: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut paren_depth = 0usize;
+    let mut in_class = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (idx, ch) in expr.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '[' if !in_class => in_class = true,
+            ']' if in_class => in_class = false,
+            '(' if !in_class => paren_depth += 1,
+            ')' if !in_class && paren_depth > 0 => paren_depth -= 1,
+            '|' if !in_class && paren_depth == 0 => {
+                parts.push(&expr[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&expr[start..]);
+    parts
+}
+
+/// Merge two `|`-delimited matcher patterns deterministically without duplicate alternatives.
+fn merge_pipe_matcher(existing: &str, extra: &str) -> String {
+    if existing.is_empty() {
+        return extra.to_string();
+    }
+    if extra.is_empty() {
+        return existing.to_string();
+    }
+    if existing == "*" || extra == "*" {
+        return "*".to_string();
+    }
+    let mut out: Vec<&str> = Vec::new();
+    for part in split_top_level_pipe(existing)
+        .into_iter()
+        .chain(split_top_level_pipe(extra))
+    {
+        if !part.is_empty() && !out.contains(&part) {
+            out.push(part);
+        }
+    }
+    out.join("|")
+}
+
+fn merge_string_array_dedup(target: &mut Vec<Value>, extra: &[Value], field: &str) -> R<()> {
+    for item in extra {
+        let Some(s) = item.as_str() else {
+            return Err(format!("overlay field '{field}' must contain only strings"));
+        };
+        if s.trim().is_empty() {
+            return Err(format!(
+                "overlay field '{field}' must not contain empty strings"
+            ));
+        }
+        if !target.iter().any(|v| v.as_str() == Some(s)) {
+            target.push(Value::String(s.to_string()));
+        }
+    }
+    Ok(())
+}
+
+fn merge_provider_overlay(
+    base_spec: &mut Map<String, Value>,
+    overlay_spec: &Map<String, Value>,
+    provider_name: &str,
+) -> R<()> {
+    for (key, val) in overlay_spec {
+        match key.as_str() {
+            "events" => {
+                let Some(ov_events) = val.as_object() else {
+                    return Err(format!(
+                        "overlay provider '{provider_name}.events' must be an object"
+                    ));
+                };
+                let base_events = base_spec
+                    .entry("events".to_string())
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .ok_or_else(|| {
+                        format!("base provider '{provider_name}.events' is not an object")
+                    })?;
+                for (event_name, groups_val) in ov_events {
+                    let Some(ov_groups) = groups_val.as_array() else {
+                        return Err(format!(
+                            "overlay provider '{provider_name}.events.{event_name}' must be an array"
+                        ));
+                    };
+                    let base_groups = base_events
+                        .entry(event_name.clone())
+                        .or_insert_with(|| Value::Array(Vec::new()))
+                        .as_array_mut()
+                        .ok_or_else(|| {
+                            format!("base provider '{provider_name}.events.{event_name}' is not an array")
+                        })?;
+                    for group in ov_groups {
+                        let Some(group_obj) = group.as_object() else {
+                            return Err(format!(
+                                "overlay provider '{provider_name}.events.{event_name}' entries must be objects"
+                            ));
+                        };
+                        let cat = group_obj
+                            .get("category")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let flags = group_obj.get("flags").and_then(Value::as_str);
+                        if !cat.is_empty()
+                            && let Some(existing) = base_groups.iter_mut().find(|g| {
+                                g.get("category").and_then(Value::as_str) == Some(cat)
+                                    && g.get("flags").and_then(Value::as_str) == flags
+                            })
+                        {
+                            if let (Some(ex_obj), Some(extra_matcher)) = (
+                                existing.as_object_mut(),
+                                group_obj.get("matcher").and_then(Value::as_str),
+                            ) {
+                                let cur_matcher =
+                                    ex_obj.get("matcher").and_then(Value::as_str).unwrap_or("");
+                                let merged = merge_pipe_matcher(cur_matcher, extra_matcher);
+                                ex_obj.insert("matcher".into(), Value::String(merged));
+                                if let Some(timeout) = group_obj.get("timeout") {
+                                    ex_obj.insert("timeout".into(), timeout.clone());
+                                }
+                            }
+                        } else if !base_groups.contains(group) {
+                            base_groups.push(group.clone());
+                        }
+                    }
+                }
+            }
+            "combined" => {
+                let Some(ov_comb) = val.as_object() else {
+                    return Err(format!(
+                        "overlay provider '{provider_name}.combined' must be an object"
+                    ));
+                };
+                let base_comb = base_spec
+                    .entry("combined".to_string())
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .ok_or_else(|| {
+                        format!("base provider '{provider_name}.combined' is not an object")
+                    })?;
+                for (cat, m_val) in ov_comb {
+                    let Some(extra_matcher) = m_val.as_str() else {
+                        return Err(format!(
+                            "overlay provider '{provider_name}.combined.{cat}' must be a string"
+                        ));
+                    };
+                    if let Some(existing) = base_comb.get(cat).and_then(Value::as_str) {
+                        let merged = merge_pipe_matcher(existing, extra_matcher);
+                        base_comb.insert(cat.clone(), Value::String(merged));
+                    } else {
+                        base_comb.insert(cat.clone(), Value::String(extra_matcher.to_string()));
+                    }
+                }
+            }
+            "na" => {
+                let Some(ov_na) = val.as_object() else {
+                    return Err(format!(
+                        "overlay provider '{provider_name}.na' must be an object"
+                    ));
+                };
+                let base_na = base_spec
+                    .entry("na".to_string())
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .ok_or_else(|| {
+                        format!("base provider '{provider_name}.na' is not an object")
+                    })?;
+                for (cat, reason) in ov_na {
+                    base_na.insert(cat.clone(), reason.clone());
+                }
+            }
+            "post" | "after" | "session_end" | "stop" => {
+                if let (Some(base_sub), Some(ov_sub)) = (
+                    base_spec.get_mut(key).and_then(Value::as_object_mut),
+                    val.as_object(),
+                ) {
+                    for (sub_k, sub_v) in ov_sub {
+                        if sub_k == "matcher"
+                            && let (Some(cur), Some(extra)) = (
+                                base_sub.get("matcher").and_then(Value::as_str),
+                                sub_v.as_str(),
+                            )
+                        {
+                            let merged = merge_pipe_matcher(cur, extra);
+                            base_sub.insert("matcher".into(), Value::String(merged));
+                        } else if sub_k == "events"
+                            && let (Some(cur_arr), Some(extra_arr)) = (
+                                base_sub.get_mut("events").and_then(Value::as_array_mut),
+                                sub_v.as_array(),
+                            )
+                        {
+                            merge_string_array_dedup(
+                                cur_arr,
+                                extra_arr,
+                                &format!("{provider_name}.{key}.events"),
+                            )?;
+                        } else {
+                            base_sub.insert(sub_k.clone(), sub_v.clone());
+                        }
+                    }
+                } else {
+                    base_spec.insert(key.clone(), val.clone());
+                }
+            }
+            _ => {
+                base_spec.insert(key.clone(), val.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Merge a single JSON overlay object deterministically into `base`.
+pub fn merge_manifest_overlay(base: &mut Value, overlay: &Value) -> R<()> {
+    let Some(base_obj) = base.as_object_mut() else {
+        return Err("base manifest must be a JSON object".into());
+    };
+    let Some(ov_obj) = overlay.as_object() else {
+        return Err("manifest overlay must be a JSON object".into());
+    };
+
+    for (key, val) in ov_obj {
+        match key.as_str() {
+            "_doc" => {
+                if !val.is_string() {
+                    return Err("overlay field '_doc' must be a string".into());
+                }
+            }
+            "version" => {
+                if val.as_u64() != Some(1) {
+                    return Err(format!("unsupported manifest overlay version: {val}"));
+                }
+            }
+            "command" => {
+                let Some(cmd) = val.as_str() else {
+                    return Err("overlay field 'command' must be a string".into());
+                };
+                if cmd.trim().is_empty() {
+                    return Err("overlay field 'command' must not be empty".into());
+                }
+                base_obj.insert("command".into(), Value::String(cmd.to_string()));
+            }
+            "required_categories" => {
+                let Some(extra) = val.as_array() else {
+                    return Err("overlay field 'required_categories' must be an array".into());
+                };
+                let target = base_obj
+                    .entry("required_categories".to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()))
+                    .as_array_mut()
+                    .ok_or("base manifest 'required_categories' is not an array")?;
+                merge_string_array_dedup(target, extra, "required_categories")?;
+            }
+            "categories" | "shared" | "aliases" => {
+                let Some(ov_map) = val.as_object() else {
+                    return Err(format!("overlay field '{key}' must be an object"));
+                };
+                let target = base_obj
+                    .entry(key.clone())
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .ok_or_else(|| format!("base manifest '{key}' is not an object"))?;
+                for (k, v) in ov_map {
+                    if !v.is_string() {
+                        return Err(format!("overlay field '{key}.{k}' must be a string"));
+                    }
+                    target.insert(k.clone(), v.clone());
+                }
+            }
+            "providers" => {
+                let Some(ov_providers) = val.as_object() else {
+                    return Err("overlay field 'providers' must be an object".into());
+                };
+                let base_providers = base_obj
+                    .entry("providers".to_string())
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .ok_or("base manifest 'providers' is not an object")?;
+                for (prov_name, prov_val) in ov_providers {
+                    let Some(ov_spec) = prov_val.as_object() else {
+                        return Err(format!(
+                            "overlay provider '{prov_name}' must be a JSON object"
+                        ));
+                    };
+                    if let Some(existing) = base_providers
+                        .get_mut(prov_name)
+                        .and_then(Value::as_object_mut)
+                    {
+                        merge_provider_overlay(existing, ov_spec, prov_name)?;
+                    } else {
+                        base_providers.insert(prov_name.clone(), Value::Object(ov_spec.clone()));
+                    }
+                }
+            }
+            other => {
+                return Err(format!("unknown manifest overlay field '{other}'"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Load a base manifest and merge `overlays` in deterministic order.
+pub fn load_manifest_with_overlays(base_path: Option<&Path>, overlays: &[PathBuf]) -> R<Value> {
+    if overlays.len() > MAX_MANIFEST_OVERLAYS {
+        return Err(format!(
+            "manifest overlay limit exceeded: {} specified (maximum {MAX_MANIFEST_OVERLAYS})",
+            overlays.len()
+        ));
+    }
+    let mut base = load_manifest(base_path)?;
+    for overlay_path in overlays {
+        let overlay = read_capped_json(overlay_path)?;
+        merge_manifest_overlay(&mut base, &overlay)
+            .map_err(|e| format!("manifest overlay '{}': {e}", overlay_path.display()))?;
+    }
+    Ok(base)
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -566,9 +943,102 @@ pub fn render_text(m: &Value, name: &str, opts: &RenderOptions) -> R<String> {
     }
 }
 
-/// Validate manifest invariants: category coverage, regex validity, post-tool hints, aliases, and paths.
+fn has_shell_meta(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\0' | ';'
+                    | '&'
+                    | '|'
+                    | '$'
+                    | '`'
+                    | '('
+                    | ')'
+                    | '<'
+                    | '>'
+                    | '\\'
+                    | '\''
+                    | '"'
+                    | '*'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '~'
+                    | '#'
+                    | '!'
+            )
+    })
+}
+
+fn validate_relative_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\0')
+        || path.contains('\\')
+        || path.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    !path
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+fn validate_flags_str(flags: &str) -> bool {
+    if flags.trim().is_empty() || has_shell_meta(flags) {
+        return false;
+    }
+    let mut count = 0usize;
+    for tok in flags.split_ascii_whitespace() {
+        if !tok.starts_with('-') || tok.contains("..") {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
+}
+
+fn validate_subcommand_str(sub: &str) -> bool {
+    if sub.trim().is_empty() || has_shell_meta(sub) {
+        return false;
+    }
+    let mut tokens = sub.split_ascii_whitespace();
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    if first.starts_with('-')
+        || first.contains('/')
+        || first.contains("..")
+        || !first
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return false;
+    }
+    for tok in tokens {
+        if tok.contains("..") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validate manifest invariants: category coverage, regex validity, post-tool hints, aliases,
+/// path safety, and shell metacharacter safety on flags/subcommands.
 pub fn validate_manifest(m: &Value) -> Vec<String> {
     let mut problems = Vec::new();
+    if let Some(cmd) = m.get("command").and_then(Value::as_str)
+        && (cmd.trim().is_empty()
+            || has_shell_meta(cmd)
+            || cmd.chars().any(|c| c.is_whitespace())
+            || cmd.split('/').any(|seg| seg == ".."))
+    {
+        problems.push(format!("invalid manifest command '{cmd}'"));
+    }
+
     let Some(providers) = m.get("providers").and_then(Value::as_object) else {
         problems.push(miss("providers"));
         return problems;
@@ -580,11 +1050,56 @@ pub fn validate_manifest(m: &Value) -> Vec<String> {
     for name in &names {
         let p = &providers[name.as_str()];
         let cfg_path = s(p, "config_path");
-        if cfg_path.is_empty()
-            || cfg_path.starts_with('/')
-            || cfg_path.split('/').any(|seg| seg == "..")
-        {
+        if !validate_relative_path(cfg_path) {
             problems.push(format!("{name}: invalid relative config_path '{cfg_path}'"));
+        }
+        let flavour = s(p, "flavour");
+        if !flavour.is_empty() && Flavour::from_str(flavour).is_err() {
+            problems.push(format!("{name}: invalid flavour '{flavour}'"));
+        }
+        if let Some(plugin_path) = p.get("plugin").and_then(Value::as_str)
+            && !validate_relative_path(plugin_path)
+        {
+            problems.push(format!(
+                "{name}: invalid relative plugin path '{plugin_path}'"
+            ));
+        }
+        if let Some(events) = p.get("events").and_then(Value::as_object) {
+            for (ev_name, groups) in events {
+                for g in groups.as_array().into_iter().flatten() {
+                    if let Some(flags) = g.get("flags").and_then(Value::as_str)
+                        && !validate_flags_str(flags)
+                    {
+                        problems.push(format!(
+                            "{name}: unsafe flags '{flags}' in event '{ev_name}'"
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(post) = p.get("post").and_then(Value::as_object)
+            && let Some(flags) = post.get("flags").and_then(Value::as_str)
+            && !validate_flags_str(flags)
+        {
+            problems.push(format!("{name}: unsafe post.flags '{flags}'"));
+        }
+        if let Some(after) = p.get("after").and_then(Value::as_object)
+            && let Some(flags) = after.get("flags").and_then(Value::as_str)
+            && !validate_flags_str(flags)
+        {
+            problems.push(format!("{name}: unsafe after.flags '{flags}'"));
+        }
+        if let Some(end) = p.get("session_end").and_then(Value::as_object)
+            && let Some(sub) = end.get("subcommand").and_then(Value::as_str)
+            && !validate_subcommand_str(sub)
+        {
+            problems.push(format!("{name}: unsafe session_end.subcommand '{sub}'"));
+        }
+        if let Some(stop) = p.get("stop").and_then(Value::as_object)
+            && let Some(sub) = stop.get("subcommand").and_then(Value::as_str)
+            && !validate_subcommand_str(sub)
+        {
+            problems.push(format!("{name}: unsafe stop.subcommand '{sub}'"));
         }
         for cat in category_gaps(m, name).unwrap_or_default() {
             problems.push(format!(
@@ -645,7 +1160,7 @@ fn split_flag<'a>(
     }
     if matches!(
         arg,
-        "--manifest" | "--command" | "--config" | "--home" | "--only"
+        "--manifest" | "--manifest-overlay" | "--command" | "--config" | "--home" | "--only"
     ) {
         let Some(v) = next.next() else {
             return Err(format!("option {arg} requires a value"));
@@ -659,10 +1174,27 @@ const HOOKGEN_HELP: &str = "\
 agent-guard hookgen - generate and check provider hook configurations
 
 USAGE:
-    agent-guard hookgen providers [--manifest <PATH>]
-    agent-guard hookgen render <PROVIDER> [--command <PATH>] [--config <PATH>] [--manifest <PATH>]
-    agent-guard hookgen check [--home <DIR>] [--only <PROVIDERS>] [--command <PATH>] [--config <PATH>] [--manifest <PATH>]
+    agent-guard hookgen providers [--manifest <PATH>] [--manifest-overlay <PATH>...]
+    agent-guard hookgen render <PROVIDER> [--command <PATH>] [--config <PATH>] [--manifest <PATH>] [--manifest-overlay <PATH>...]
+    agent-guard hookgen check [--home <DIR>] [--only <PROVIDERS>] [--command <PATH>] [--config <PATH>] [--manifest <PATH>] [--manifest-overlay <PATH>...]
+
+ENVIRONMENT:
+    AGENT_GUARD_MANIFEST_OVERLAYS   Colon-separated manifest overlay JSON files
 ";
+
+fn load_and_validate_cli_manifest(
+    manifest_path: Option<&Path>,
+    cli_overlays: &[PathBuf],
+) -> R<Value> {
+    let mut overlays = resolve_env_manifest_overlays();
+    overlays.extend(cli_overlays.iter().cloned());
+    let m = load_manifest_with_overlays(manifest_path, &overlays)?;
+    let problems = validate_manifest(&m);
+    if !problems.is_empty() {
+        return Err(format!("invalid manifest:\n  {}", problems.join("\n  ")));
+    }
+    Ok(m)
+}
 
 /// CLI entrypoint for `agent-guard hookgen`.
 pub fn run_cli(argv: &[String]) -> i32 {
@@ -681,6 +1213,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
     match subcmd {
         "providers" => {
             let mut manifest_path: Option<PathBuf> = None;
+            let mut overlays: Vec<PathBuf> = Vec::new();
             let mut it = argv[1..].iter();
             while let Some(a) = it.next() {
                 if matches!(a.as_str(), "-h" | "--help") {
@@ -689,11 +1222,12 @@ pub fn run_cli(argv: &[String]) -> i32 {
                 }
                 match split_flag(a, &mut it) {
                     Ok(("--manifest", Some(v))) => manifest_path = Some(PathBuf::from(v)),
+                    Ok(("--manifest-overlay", Some(v))) => overlays.push(PathBuf::from(v)),
                     Ok((other, _)) => return usage(&format!("unrecognized argument: {other}")),
                     Err(e) => return usage(&e),
                 }
             }
-            let m = match load_manifest(manifest_path.as_deref()) {
+            let m = match load_and_validate_cli_manifest(manifest_path.as_deref(), &overlays) {
                 Ok(m) => m,
                 Err(e) => {
                     eprintln!("agent-guard hookgen: {e}");
@@ -708,6 +1242,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
         "render" => {
             let mut provider: Option<String> = None;
             let mut manifest_path: Option<PathBuf> = None;
+            let mut overlays: Vec<PathBuf> = Vec::new();
             let mut opts = RenderOptions::default();
             let mut it = argv[1..].iter();
             while let Some(a) = it.next() {
@@ -717,6 +1252,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
                 }
                 match split_flag(a, &mut it) {
                     Ok(("--manifest", Some(v))) => manifest_path = Some(PathBuf::from(v)),
+                    Ok(("--manifest-overlay", Some(v))) => overlays.push(PathBuf::from(v)),
                     Ok(("--command", Some(v))) => opts.command = Some(v),
                     Ok(("--config", Some(v))) => opts.config = Some(v),
                     Ok((other, None)) if !other.starts_with('-') && provider.is_none() => {
@@ -729,7 +1265,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
             let Some(provider) = provider else {
                 return usage("missing required argument <PROVIDER>");
             };
-            let m = match load_manifest(manifest_path.as_deref()) {
+            let m = match load_and_validate_cli_manifest(manifest_path.as_deref(), &overlays) {
                 Ok(m) => m,
                 Err(e) => {
                     eprintln!("agent-guard hookgen: {e}");
@@ -749,6 +1285,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
         }
         "check" => {
             let mut manifest_path: Option<PathBuf> = None;
+            let mut overlays: Vec<PathBuf> = Vec::new();
             let mut home: Option<String> = None;
             let mut only: Vec<String> = Vec::new();
             let mut opts = RenderOptions::default();
@@ -760,6 +1297,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
                 }
                 match split_flag(a, &mut it) {
                     Ok(("--manifest", Some(v))) => manifest_path = Some(PathBuf::from(v)),
+                    Ok(("--manifest-overlay", Some(v))) => overlays.push(PathBuf::from(v)),
                     Ok(("--command", Some(v))) => opts.command = Some(v),
                     Ok(("--config", Some(v))) => opts.config = Some(v),
                     Ok(("--home", Some(v))) => home = Some(v),
@@ -774,20 +1312,13 @@ pub fn run_cli(argv: &[String]) -> i32 {
                     Err(e) => return usage(&e),
                 }
             }
-            let m = match load_manifest(manifest_path.as_deref()) {
+            let m = match load_and_validate_cli_manifest(manifest_path.as_deref(), &overlays) {
                 Ok(m) => m,
                 Err(e) => {
                     eprintln!("agent-guard hookgen: {e}");
                     return 1;
                 }
             };
-            let manifest_problems = validate_manifest(&m);
-            if !manifest_problems.is_empty() {
-                for p in &manifest_problems {
-                    eprintln!("manifest: {p}");
-                }
-                return 1;
-            }
             let home_dir = home.unwrap_or_else(apath::home);
             let inst_opts = install::InstallOptions {
                 home: home_dir,
