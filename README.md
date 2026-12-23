@@ -6,10 +6,11 @@ A fast, fail-closed policy-enforcement hook engine for coding agents.
 
 ## Features
 
-- **Fail-closed shell parser**: Analyses pipelines, command lists, subshells, substitutions, heredocs, wrappers (`sudo`, `env`, `bash -c`, `xargs`, `find -exec`), and redirections. Commands that cannot be parsed safely are never silently allowed.
+- **Fail-closed shell parser**: Analyses pipelines, command lists, subshells, substitutions, heredocs, wrappers (`sudo`, `env`, `bash -c`, `xargs`, `find -exec`), and redirections. Commands that cannot be parsed safely trigger `on_unparseable` (default: `"ask"`).
 - **Declarative policy engine**: Configure rules in `agent-guard.toml` and layered policy packs (`policies.d/*.toml`, `$AGENT_GUARD_POLICY_DIRS`, `--policy-dir`) with priority ordering, regex and glob matchers, tool filters, and lifecycle event filters.
+- **External subprocess plugins**: Delegate stateful or custom policy checks to external executables over a versioned JSON stdin/stdout protocol with hard deadlines and Unix process-group cleanup.
 - **Built-in guards**: Protect against reading secret files (`secret_read`), writing to protected paths (`protected_paths`), and committing forbidden trailers (`git_commit_trailers`).
-- **Multi-provider hook generation and installation**: Generate and safely install hook configurations from a single manifest for Claude Code, Codex CLI, Gemini CLI, Antigravity CLI, Grok CLI, Kimi CLI, Crush, OpenCode, and Pi.
+- **Multi-provider hook generation and installation**: Generate and safely install hook configurations from a single manifest (with optional `--manifest-overlay` merging) for Claude Code, Codex CLI, Gemini CLI, Antigravity CLI, Grok CLI, Kimi CLI, Crush, OpenCode, and Pi.
 - **Offline validation and replay testing**: Validate policy files with `agent-guard check` and verify behaviour against JSON fixtures with `agent-guard test`.
 
 ## Installation
@@ -130,13 +131,15 @@ fast_allow_commands = ["git status", "git diff", "git log", "pwd"]
 2. Policy pack directories: `~/.config/agent-guard/policies.d/*.toml` (sorted lexicographically by filename), colon-separated directories in `$AGENT_GUARD_POLICY_DIRS`, and repeatable `--policy-dir <DIR>` flags.
 3. Optional repo-local `.agent-guard.toml` only when explicitly opted in via `--allow-repo-config` or `defaults.load_repo_config = true`.
 
-Built-in guards merge monotonically (union of patterns and strictest action wins). Lower-trust repo-local configs cannot disable built-in guards, weaken `on_unparseable`, or add `fast_allow` entries. Rules across all layers follow `deny > ask > allow` precedence.
+Built-in guards merge monotonically (union of patterns and strictest action wins). Lower-trust repo-local configs cannot disable built-in guards, weaken `on_unparseable`, add `fast_allow` entries, or define `[[plugins]]`. Matched rules across all layers follow `deny > ask > allow` precedence (trusted `fast_allow` entries skip declarative `[[rules]]` while built-in guards and matching plugins still run).
+
+For full details on layered policy packs, external subprocess plugins (`[[plugins]]`), and manifest overlays (`--manifest-overlay`), see the [Thin-Overlay Architecture Guide](docs/thin-overlay.md).
 
 ### Built-in Guards (`[builtins]`)
 
-1. **`[builtins.secret_read]`** (enabled by default): Blocks reading or referencing sensitive files (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`, `.aws/credentials`, `.netrc`) via file tools or shell commands.
-2. **`[builtins.protected_paths]`** (disabled until `paths` are configured): Blocks file writes, edits, and mutating shell commands targeting configured paths or globs.
-3. **`[builtins.git_commit_trailers]`** (disabled until `forbidden_patterns` are configured): Blocks `git commit` invocations whose message contains matching trailer patterns (for example, `(?im)^Co-Authored-By:`).
+1. **`[builtins.secret_read]`** (off until configured; default patterns include `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`, `.aws/credentials`, `.netrc`): Blocks reading or referencing sensitive files via file tools or shell commands.
+2. **`[builtins.protected_paths]`** (off until `paths` are configured): Blocks file writes, edits, and mutating shell commands targeting configured paths or globs.
+3. **`[builtins.git_commit_trailers]`** (off until `forbidden_patterns` are configured): Blocks `git commit` invocations whose message contains matching trailer patterns (for example, `(?im)^Co-Authored-By:`).
 
 Each built-in guard supports `enabled`, `action` (`"deny"` or `"ask"`), and an optional custom `reason`.
 
