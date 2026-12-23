@@ -4,7 +4,10 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/ergondev/agent-guard"
+readme = "README.md"
 description = "Policy-enforcement hook engine for coding agents"
+keywords = ["agent", "hooks", "policy", "security", "cli"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 fancy-regex = "0.14"

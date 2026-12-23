@@ -79,13 +79,13 @@ export default function (pi: any) {
       encoding: "utf8",
       timeout: 20000,
     });
-    if (r.error) return;
     if (r.status === 2) {
       return {
         block: true,
         reason: (r.stderr || "blocked by agent-guard").trim(),
       };
     }
+    if (r.error) return;
     if (r.status === 0) {
       let reason = "";
       try {

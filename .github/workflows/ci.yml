@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      adapters: ${{ steps.filter.outputs.adapters }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            rust:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'src/**'
+              - 'tests/**'
+              - 'examples/**'
+              - 'manifest.json'
+              - '.github/workflows/ci.yml'
+            adapters:
+              - 'adapters/**'
+              - '.github/workflows/ci.yml'
+
+  rust:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --all-targets
+      - name: Smoke-test example policy and replay fixtures
+        run: |
+          cargo run -- check --config examples/agent-guard.toml
+          cargo run -- test --config examples/agent-guard.toml --fixtures tests/fixtures/engine_replay.json
+
+  adapters:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.adapters == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check OpenCode JavaScript adapter syntax
+        run: node --check adapters/agent-guard.opencode.js
+      - name: Check Pi TypeScript adapter syntax
+        run: |
+          set -euo pipefail
+          node -e 'import("node:fs").then(async fs => { const { stripTypeScriptTypes } = await import("node:module"); process.stdout.write(stripTypeScriptTypes(fs.readFileSync("adapters/agent-guard.ts", "utf8"))); })' \
+            | node --input-type=module --check
+
+  ci-gate:
+    needs: [changes, rust, adapters]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify required job results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUST_RESULT: ${{ needs.rust.result }}
+          ADAPTERS_RESULT: ${{ needs.adapters.result }}
+        run: |
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "changes job did not succeed: $CHANGES_RESULT"
+            exit 1
+          fi
+          for res in "$RUST_RESULT" "$ADAPTERS_RESULT"; do
+            if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then
+              echo "Required job did not pass: rust=$RUST_RESULT adapters=$ADAPTERS_RESULT"
+              exit 1
+            fi
+          done
+          echo "CI gate passed: changes=$CHANGES_RESULT rust=$RUST_RESULT adapters=$ADAPTERS_RESULT"
