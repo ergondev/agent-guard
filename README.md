@@ -7,7 +7,7 @@ A fast, fail-closed policy-enforcement hook engine for coding agents.
 ## Features
 
 - **Fail-closed shell parser**: Analyses pipelines, command lists, subshells, substitutions, heredocs, wrappers (`sudo`, `env`, `bash -c`, `xargs`, `find -exec`), and redirections. Commands that cannot be parsed safely are never silently allowed.
-- **Declarative policy engine**: Configure rules in `agent-guard.toml` with priority ordering, regex and glob matchers, tool filters, and lifecycle event filters.
+- **Declarative policy engine**: Configure rules in `agent-guard.toml` and layered policy packs (`policies.d/*.toml`, `$AGENT_GUARD_POLICY_DIRS`, `--policy-dir`) with priority ordering, regex and glob matchers, tool filters, and lifecycle event filters.
 - **Built-in guards**: Protect against reading secret files (`secret_read`), writing to protected paths (`protected_paths`), and committing forbidden trailers (`git_commit_trailers`).
 - **Multi-provider hook generation and installation**: Generate and safely install hook configurations from a single manifest for Claude Code, Codex CLI, Gemini CLI, Antigravity CLI, Grok CLI, Kimi CLI, Crush, OpenCode, and Pi.
 - **Offline validation and replay testing**: Validate policy files with `agent-guard check` and verify behaviour against JSON fixtures with `agent-guard test`.
@@ -120,6 +120,17 @@ fast_allow_commands = ["git status", "git diff", "git log", "pwd"]
 
 - `on_unparseable`: Decision emitted when the shell parser cannot safely parse a command (default: `"ask"`).
 - `fast_allow_tools` and `fast_allow_commands`: Safe read-only tools and shell command prefixes that skip custom declarative `[[rules]]`. Built-in safety guards always run first and cannot be bypassed by `fast_allow`.
+- `load_repo_config`: Optional boolean (default: `false`) to opt in to loading a repo-local `.agent-guard.toml` layer.
+
+### Layered Policy Packs
+
+`agent-guard` loads and merges policy layers in deterministic order:
+
+1. Base config (`--config <PATH>`, or `~/.config/agent-guard/agent-guard.toml` if present).
+2. Policy pack directories: `~/.config/agent-guard/policies.d/*.toml` (sorted lexicographically by filename), colon-separated directories in `$AGENT_GUARD_POLICY_DIRS`, and repeatable `--policy-dir <DIR>` flags.
+3. Optional repo-local `.agent-guard.toml` only when explicitly opted in via `--allow-repo-config` or `defaults.load_repo_config = true`.
+
+Built-in guards merge monotonically (union of patterns and strictest action wins). Lower-trust repo-local configs cannot disable built-in guards, weaken `on_unparseable`, or add `fast_allow` entries. Rules across all layers follow `deny > ask > allow` precedence.
 
 ### Built-in Guards (`[builtins]`)
 
@@ -155,12 +166,13 @@ Supported rule fields:
 - `action`: `"allow"`, `"deny"`, `"ask"`, or `"context"`
 - `reason`: Message returned to the agent or user
 
-## Fail-Closed Shell Parser Guarantees
+## Fail-Closed Shell Parser and Hook Protocol Guarantees
 
-- **Bounded input**: Stdin is capped at 1 MiB and invalid UTF-8 or malformed JSON fails closed rather than silently allowing a tool call.
+- **Bounded stdin and protocol handling**: Stdin is capped at 1 MiB, and oversized stdin or invalid UTF-8 exits with code 2. Empty stdin, malformed JSON payloads, and unexpected evaluator panics fail open (exit 0) in `src/protocol.rs` so broken harness payloads do not wedge an agent session.
+- **Fail-closed shell parsing**: Unparseable shell commands inside valid JSON payloads never silently pass. They trigger `[defaults].on_unparseable` (default: `"ask"`).
 - **Full command decomposition**: Splits compound commands (`&&`, `||`, `;`, `|`, `&`, newlines), inspects nested `$(...)` and backtick substitutions, strips wrapper commands (`sudo`, `env`, `nohup`, `timeout`, `command`, `exec`), and recurses into `sh -c` / `bash -c` strings.
 - **Unparseable detection**: Unmatched quotes, deeply nested substitutions, unsupported shell constructs, or ambiguous quoting flag the command as unparseable and trigger `[defaults].on_unparseable`.
-- **Symlink-safe installer**: `agent-guard install` rejects path traversal and refuses to overwrite symlinks or follow symlinks escaping the target home directory.
+- **Symlink-safe loader and installer**: Policy pack loading rejects symlinks escaping policy or repository directories, and `agent-guard install` rejects path traversal and refuses to overwrite or follow escaping symlinks.
 
 ## Licence
 
