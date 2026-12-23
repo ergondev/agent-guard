@@ -1,0 +1,209 @@
+[
+  {
+    "name": "allow-safe-read-file",
+    "request": {
+      "hook_event_name": "PreToolUse",
+      "tool_name": "Read",
+      "tool_input": {
+        "file_path": "/workspace/app/src/main.rs"
+      },
+      "cwd": "/workspace/app"
+    },
+    "expected_decision": "allow"
+  },
+  {
+    "name": "deny-secret-read-tool-even-when-fast-allowed",
+    "request": {
+      "hook_event_name": "PreToolUse",
+      "tool_name": "Read",
+      "tool_input": {
+        "file_path": "/workspace/app/.env"
+      },
+      "cwd": "/workspace/app"
+    },
+    "expected_decision": "deny",
+    "expected_reason_contains": "secret_read"
+  },
+  {
+    "name": "deny-secret-read-shell-cat-env",
+    "request": {
+      "hook_event_name": "PreToolUse",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "cat .env.production"
+      },
+      "cwd": "/workspace/app"
+    },
+    "expected_decision": "deny",
+    "expected_reason_contains": "secret_read"
+  },
+  {
+    "name": "deny-secret-read-shell-input-redirect",
+    "request": {
+      "hook_event_name": "PreToolUse",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "wc -l < /home/example/.aws/credentials"
+      },
+      "cwd": "/workspace/app"
+    },
+    "expected_decision": "deny",
+    "expected_reason_contains": "secret_read"
+  },
+  {
+    "name": "deny-protected-path-write-tool",
+    "request": {
+      "hook_event_name": "PreToolUse",
+      "tool_name": "Write",
+      "tool_input": {
+        "file_path": "/workspace/readonly/settings.toml",
+        "content": "debug = true"
+      },
+      "cwd": "/workspace/app"
+    },
+    "expected_decision": "deny",
+    "expected_reason_contains": "protected_paths"
+  },
+  {
+    "name": "deny-protected-path-shell-redirect",
+    "request": {
+      "hook_event_name": "PreToolUse",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "cd /workspace && echo hi > readonly/out.txt"
+      },
+      "cwd": "/workspace/app"
+    },
+    "expected_decision": "deny",
+    "expected_reason_contains": "protected_paths"
+  },
+  {
+    "name": "deny-protected-path-relative-glob",
+    "request": {
+      "hook_event_name": "PreToolUse",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "rm config/production/db.yaml"
+      },
+      "cwd": "/workspace/app"
+    },
+    "expected_decision": "deny",
+    "expected_reason_contains": "protected_paths"
+  },
+  {
+    "name": "allow-read-from-protected-path",
+    "request": {
+      "hook_event_name": "PreToolUse",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "cat /workspace/readonly/settings.toml"
+      },
+      "cwd": "/workspace/app"
+    },
+    "expected_decision": "allow"
+  },
+  {
+    "name": "deny-forbidden-git-commit-trailer",
+    "request": {
+      "hook_event_name": "PreToolUse",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "git commit -m 'feat: add parser\n\nCo-Authored-By: Bot <bot@example.com>'"
+      },
+      "cwd": "/workspace/app"
+    },
+    "expected_decision": "deny",
+    "expected_reason_contains": "git_commit_trailers"
+  },
+  {
+    "name": "allow-clean-git-commit",
+    "request": {
+      "hook_event_name": "PreToolUse",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "git commit -m 'feat: add declarative rule engine'"
+      },
+      "cwd": "/workspace/app"
+    },
+    "expected_decision": "allow"
+  },
+  {
+    "name": "precedence-deny-beats-ask-on-force-push",
+    "request": {
+      "hook_event_name": "PreToolUse",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "git push --force origin main"
+      },
+      "cwd": "/workspace/app"
+    },
+    "expected_decision": "deny",
+    "expected_reason_contains": "Force pushing is forbidden"
+  },
+  {
+    "name": "ask-on-normal-git-push",
+    "request": {
+      "hook_event_name": "PreToolUse",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "git push origin feature"
+      },
+      "cwd": "/workspace/app"
+    },
+    "expected_decision": "ask",
+    "expected_reason_contains": "Confirm before pushing"
+  },
+  {
+    "name": "deny-hardcoded-api-key-in-rust-file",
+    "request": {
+      "hook_event_name": "PreToolUse",
+      "tool_name": "Write",
+      "tool_input": {
+        "file_path": "/workspace/app/src/client.rs",
+        "content": "const KEY: &str = \"DEMO_LIVE_KEY_0123456789ABCDEF\";"
+      },
+      "cwd": "/workspace/app"
+    },
+    "expected_decision": "deny",
+    "expected_reason_contains": "Do not hardcode API keys"
+  },
+  {
+    "name": "context-on-post-tool-use-rust-edit",
+    "request": {
+      "hook_event_name": "PostToolUse",
+      "tool_name": "Edit",
+      "tool_input": {
+        "file_path": "/workspace/app/src/lib.rs",
+        "new_string": "pub mod engine;"
+      },
+      "cwd": "/workspace/app"
+    },
+    "expected_decision": "context",
+    "expected_reason_contains": "cargo fmt"
+  },
+  {
+    "name": "ask-on-unparseable-shell-command",
+    "request": {
+      "hook_event_name": "PreToolUse",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "echo 'unterminated"
+      },
+      "cwd": "/workspace/app"
+    },
+    "expected_decision": "ask",
+    "expected_reason_contains": "unparseable shell command"
+  },
+  {
+    "name": "fast-allow-git-status",
+    "request": {
+      "hook_event_name": "PreToolUse",
+      "tool_name": "Bash",
+      "tool_input": {
+        "command": "git status --short"
+      },
+      "cwd": "/workspace/app"
+    },
+    "expected_decision": "allow"
+  }
+]

@@ -1,0 +1,95 @@
+# Example declarative policy configuration for agent-guard.
+version = 1
+
+[defaults]
+# Fail closed when shell commands cannot be parsed safely: "deny", "ask", or "allow".
+on_unparseable = "ask"
+# Safe read-only tools that bypass declarative rules (built-in guards still run).
+fast_allow_tools = ["Read", "Glob", "Grep"]
+# Safe read-only shell command prefixes that bypass declarative rules (built-in guards still run).
+fast_allow_commands = ["git status", "git diff", "git log", "pwd"]
+
+[builtins.secret_read]
+enabled = true
+patterns = [
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "id_rsa",
+    "id_ed25519",
+    ".aws/credentials",
+    ".netrc",
+]
+action = "deny"
+
+[builtins.protected_paths]
+enabled = true
+paths = [
+    "/etc/**",
+    "/workspace/readonly",
+    "config/production/*.yaml",
+]
+action = "deny"
+
+[builtins.git_commit_trailers]
+enabled = true
+forbidden_patterns = [
+    "(?im)^Co-Authored-By:",
+    "(?im)^Generated-By:",
+]
+action = "deny"
+
+[[rules]]
+id = "deny-force-push"
+description = "Block destructive git force pushes"
+priority = 100
+events = ["PreToolUse"]
+tools = ["Bash", "run_shell_command"]
+command_head = ["git"]
+command_regex = "(?i)\\bpush\\b.*(?:--force|-f\\b)"
+action = "deny"
+reason = "Force pushing is forbidden by policy"
+
+[[rules]]
+id = "ask-git-push"
+description = "Require confirmation before pushing commits"
+priority = 50
+events = ["PreToolUse"]
+tools = ["Bash", "run_shell_command"]
+command_head = ["git"]
+command_regex = "\\bpush\\b"
+action = "ask"
+reason = "Confirm before pushing to a remote repository"
+
+[[rules]]
+id = "deny-hardcoded-api-key"
+description = "Block writing hardcoded demo API keys into source files"
+priority = 90
+events = ["PreToolUse"]
+tools = ["Write", "Edit"]
+path_globs = ["**/*.rs", "**/*.ts", "**/*.py"]
+content_regex = "DEMO_LIVE_KEY_[A-Za-z0-9]{16,}"
+action = "deny"
+reason = "Do not hardcode API keys in source files"
+
+[[rules]]
+id = "deny-rm-root"
+description = "Block recursive deletion of root"
+priority = 100
+events = ["PreToolUse"]
+command_head = ["rm"]
+command_regex = "-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r"
+path_regex = "^/$"
+action = "deny"
+reason = "Recursive deletion of / is forbidden"
+
+[[rules]]
+id = "post-edit-reminder"
+description = "Inject a reminder after editing Rust files"
+priority = 10
+events = ["PostToolUse"]
+tools = ["Write", "Edit"]
+path_globs = ["**/*.rs"]
+action = "context"
+reason = "Run cargo fmt and cargo test after modifying Rust source files"

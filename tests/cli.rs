@@ -128,3 +128,133 @@ fn test_fail_closed_cli_and_config_errors() {
     assert_ne!(code, 0);
     assert!(err.contains("invalid TOML"), "stderr: {err}");
 }
+
+#[test]
+fn test_check_subcommand_valid_and_invalid_configs() {
+    let (code, out, err) =
+        run_with_stdin(&["check", "--config", "examples/agent-guard.toml"], "", &[]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(out.contains("OK:"), "stdout={out}");
+    assert!(out.contains("secret_read"), "stdout={out}");
+
+    // Bad regex in config must fail `check`.
+    let tmp_bad_rx =
+        std::env::temp_dir().join(format!("agent_guard_bad_rx_{}.toml", std::process::id()));
+    std::fs::write(
+        &tmp_bad_rx,
+        "[[rules]]\nid = \"bad\"\ncommand_regex = \"[unclosed\"\naction = \"deny\"\n",
+    )
+    .unwrap();
+    let (code, _, err) = run_with_stdin(
+        &["check", "--config", tmp_bad_rx.to_str().unwrap()],
+        "",
+        &[],
+    );
+    let _ = std::fs::remove_file(&tmp_bad_rx);
+    assert_ne!(code, 0);
+    assert!(err.contains("invalid regex"), "stderr={err}");
+
+    // Bad glob in config must fail `check`.
+    let tmp_bad_glob =
+        std::env::temp_dir().join(format!("agent_guard_bad_glob_{}.toml", std::process::id()));
+    std::fs::write(
+        &tmp_bad_glob,
+        "[builtins.secret_read]\npatterns = [\"[unclosed\"]\n",
+    )
+    .unwrap();
+    let (code, _, err) = run_with_stdin(
+        &["check", "--config", tmp_bad_glob.to_str().unwrap()],
+        "",
+        &[],
+    );
+    let _ = std::fs::remove_file(&tmp_bad_glob);
+    assert_ne!(code, 0);
+    assert!(err.contains("invalid glob"), "stderr={err}");
+}
+
+#[test]
+fn test_replay_subcommand_pass_and_fail() {
+    let (code, out, err) = run_with_stdin(
+        &[
+            "test",
+            "--config",
+            "examples/agent-guard.toml",
+            "--fixtures",
+            "tests/fixtures/engine_replay.json",
+        ],
+        "",
+        &[],
+    );
+    assert_eq!(code, 0, "stdout={out}\nstderr={err}");
+    assert!(out.contains("0 failed"), "stdout={out}");
+
+    // Failing fixture must exit 1 and report FAIL.
+    let tmp_fail =
+        std::env::temp_dir().join(format!("agent_guard_fail_fix_{}.json", std::process::id()));
+    std::fs::write(
+        &tmp_fail,
+        r#"[{"name":"expect-wrong","request":{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"/workspace/app/.env"},"cwd":"/workspace/app"},"expected_decision":"allow"}]"#,
+    )
+    .unwrap();
+    let (code, out, _) = run_with_stdin(
+        &[
+            "test",
+            "--config",
+            "examples/agent-guard.toml",
+            "--fixtures",
+            tmp_fail.to_str().unwrap(),
+        ],
+        "",
+        &[],
+    );
+    let _ = std::fs::remove_file(&tmp_fail);
+    assert_eq!(code, 1, "stdout={out}");
+    assert!(out.contains("FAIL: expect-wrong"), "stdout={out}");
+}
+
+#[test]
+fn test_hook_mode_enforces_engine_decisions() {
+    // Secret read via Read tool denied in claude flavour.
+    let (code, out, err) = run_with_stdin(
+        &[
+            "--config",
+            "examples/agent-guard.toml",
+            "--flavour",
+            "claude",
+        ],
+        r#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"/workspace/app/.env"},"cwd":"/workspace/app"}"#,
+        &[],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).expect("valid JSON");
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    // Force push denied in exit2 flavour with exit code 2.
+    let (code, out, err) = run_with_stdin(
+        &[
+            "--config",
+            "examples/agent-guard.toml",
+            "--flavour",
+            "exit2",
+        ],
+        r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git push --force origin main"},"cwd":"/workspace/app"}"#,
+        &[],
+    );
+    assert_eq!(code, 2, "stdout={out}\nstderr={err}");
+    assert!(err.contains("Force pushing is forbidden"), "stderr={err}");
+
+    // Unparseable shell command fails closed with ask in decision flavour.
+    let (code, out, err) = run_with_stdin(
+        &[
+            "--config",
+            "examples/agent-guard.toml",
+            "--flavour",
+            "decision",
+        ],
+        r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo 'unterminated"},"cwd":"/workspace/app"}"#,
+        &[],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).expect("valid JSON");
+    assert_eq!(v["decision"], "ask");
+}

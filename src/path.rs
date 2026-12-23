@@ -220,15 +220,24 @@ pub fn matches_glob(path: &str, pattern: &str) -> Result<bool, PatternError> {
     Ok(pat.matches_with(&norm_p, opts))
 }
 
+/// Canonicalise `p` if it exists, or canonicalise its longest existing ancestor
+/// and resolve any symlinks (including dangling symlinks) before lexically
+/// normalising remaining non-existent components.
+pub fn canonicalise_with_existing_ancestor(p: &str) -> String {
+    let expanded = expanduser(p);
+    if !is_abs(&expanded) && !exists(&expanded) && !is_symlink(&expanded) {
+        return normpath(&expanded);
+    }
+    if let Ok(canon) = std::fs::canonicalize(&expanded) {
+        return normpath(&canon.to_string_lossy());
+    }
+    realpath(&expanded)
+}
+
 /// Resolve a path for containment checks: canonicalise with `realpath` when absolute or
 /// existing on disk, falling back to lexical normalisation for relative non-existent paths.
 fn resolve_for_check(p: &str) -> String {
-    let exp = expanduser(p);
-    if is_abs(&exp) || exists(&exp) || is_symlink(&exp) {
-        realpath(&exp)
-    } else {
-        normpath(&exp)
-    }
+    canonicalise_with_existing_ancestor(p)
 }
 
 /// Return `true` if `path` is equal to `root` or strictly inside `root`.
