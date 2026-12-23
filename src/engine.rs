@@ -52,6 +52,11 @@ impl Engine {
         load_config(path).map(Self::new)
     }
 
+    /// Load, merge, and compile an engine from layered policy packs.
+    pub fn from_options(opts: &crate::policy_pack::LoadOptions) -> Result<Self, String> {
+        crate::policy_pack::load_layered_config(opts).map(Self::new)
+    }
+
     /// Borrow the compiled configuration.
     pub fn config(&self) -> &CompiledConfig {
         &self.config

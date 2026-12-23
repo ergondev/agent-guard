@@ -1,7 +1,7 @@
 //! CLI entrypoint for `agent-guard`.
 
-use agent_guard::config;
 use agent_guard::engine::Engine;
+use agent_guard::policy_pack::{self, LoadOptions};
 use agent_guard::protocol::{self, Flavour, MAX_STDIN_BYTES};
 use agent_guard::test_runner;
 use std::env;
@@ -18,14 +18,14 @@ agent-guard - policy-enforcement hook engine for coding agents
 
 USAGE:
     agent-guard [OPTIONS]
-    agent-guard check --config <PATH>
-    agent-guard test --config <PATH> --fixtures <PATH>
+    agent-guard check [OPTIONS]
+    agent-guard test --fixtures <PATH> [OPTIONS]
     agent-guard hookgen <SUBCOMMAND> [OPTIONS]
     agent-guard install [OPTIONS]
     agent-guard session-end [OPTIONS]
 
 SUBCOMMANDS:
-    check                 Validate a TOML policy configuration and exit 0 on success
+    check                 Validate layered TOML policy configuration and exit 0 on success
     test                  Replay a JSON fixture suite against a policy configuration
     hookgen               Generate and check provider hook configurations
     install               Install or verify provider hook configurations
@@ -34,26 +34,29 @@ SUBCOMMANDS:
 OPTIONS:
     --flavour <FLAVOUR>   Output format: claude (default), decision, exit2, exit2ask
     --hint-only           Treat missing event names as PostToolUse hint hooks
-    --config <PATH>       Path to guard configuration file
+    --config <PATH>       Path to base guard configuration file
+    --policy-dir <DIR>    Additional policy pack directory (repeatable)
+    --allow-repo-config   Opt in to loading repo-local .agent-guard.toml
     --fixtures <PATH>     Path to JSON replay fixtures (used with `test`)
     -V, --version         Print version information
     -h, --help            Print this help message
 
 ENVIRONMENT:
-    AGENT_GUARD_DISABLE=1 Disable hook guard checks and fail open
+    AGENT_GUARD_DISABLE=1     Disable hook guard checks and fail open
+    AGENT_GUARD_POLICY_DIRS   Colon-separated extra policy pack directories
 ";
 
 enum Command {
     Hook {
         flavour: Flavour,
         hint_only: bool,
-        config: Option<PathBuf>,
+        load_opts: LoadOptions,
     },
     Check {
-        config: PathBuf,
+        load_opts: LoadOptions,
     },
     Test {
-        config: PathBuf,
+        load_opts: LoadOptions,
         fixtures: PathBuf,
     },
     Hookgen {
@@ -70,7 +73,7 @@ enum Command {
 }
 
 fn parse_check_args(args: &[OsString]) -> Result<Command, String> {
-    let mut config: Option<PathBuf> = None;
+    let mut load_opts = LoadOptions::default();
     let mut i = 0;
     while i < args.len() {
         let Some(arg) = args[i].to_str() else {
@@ -81,11 +84,25 @@ fn parse_check_args(args: &[OsString]) -> Result<Command, String> {
             "--config" => {
                 i += 1;
                 let val = args.get(i).ok_or("--config requires a path")?;
-                config = Some(PathBuf::from(val));
+                load_opts.config_path = Some(PathBuf::from(val));
             }
             other if other.starts_with("--config=") => {
                 let (_, val) = other.split_once('=').unwrap();
-                config = Some(PathBuf::from(val));
+                load_opts.config_path = Some(PathBuf::from(val));
+            }
+            "--policy-dir" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or("--policy-dir requires a directory path")?;
+                load_opts.policy_dirs.push(PathBuf::from(val));
+            }
+            other if other.starts_with("--policy-dir=") => {
+                let (_, val) = other.split_once('=').unwrap();
+                load_opts.policy_dirs.push(PathBuf::from(val));
+            }
+            "--allow-repo-config" => {
+                load_opts.allow_repo_config = true;
             }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option for check: {other}"));
@@ -96,12 +113,11 @@ fn parse_check_args(args: &[OsString]) -> Result<Command, String> {
         }
         i += 1;
     }
-    let config = config.ok_or("check requires --config <PATH>")?;
-    Ok(Command::Check { config })
+    Ok(Command::Check { load_opts })
 }
 
 fn parse_test_args(args: &[OsString]) -> Result<Command, String> {
-    let mut config: Option<PathBuf> = None;
+    let mut load_opts = LoadOptions::default();
     let mut fixtures: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
@@ -113,11 +129,25 @@ fn parse_test_args(args: &[OsString]) -> Result<Command, String> {
             "--config" => {
                 i += 1;
                 let val = args.get(i).ok_or("--config requires a path")?;
-                config = Some(PathBuf::from(val));
+                load_opts.config_path = Some(PathBuf::from(val));
             }
             other if other.starts_with("--config=") => {
                 let (_, val) = other.split_once('=').unwrap();
-                config = Some(PathBuf::from(val));
+                load_opts.config_path = Some(PathBuf::from(val));
+            }
+            "--policy-dir" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or("--policy-dir requires a directory path")?;
+                load_opts.policy_dirs.push(PathBuf::from(val));
+            }
+            other if other.starts_with("--policy-dir=") => {
+                let (_, val) = other.split_once('=').unwrap();
+                load_opts.policy_dirs.push(PathBuf::from(val));
+            }
+            "--allow-repo-config" => {
+                load_opts.allow_repo_config = true;
             }
             "--fixtures" => {
                 i += 1;
@@ -137,9 +167,11 @@ fn parse_test_args(args: &[OsString]) -> Result<Command, String> {
         }
         i += 1;
     }
-    let config = config.ok_or("test requires --config <PATH>")?;
     let fixtures = fixtures.ok_or("test requires --fixtures <PATH>")?;
-    Ok(Command::Test { config, fixtures })
+    Ok(Command::Test {
+        load_opts,
+        fixtures,
+    })
 }
 
 fn parse_args(args: &[OsString]) -> Result<Command, String> {
@@ -172,7 +204,7 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
 
     let mut flavour = Flavour::Claude;
     let mut hint_only = false;
-    let mut config: Option<PathBuf> = None;
+    let mut load_opts = LoadOptions::default();
     let mut i = 0;
     while i < args.len() {
         let Some(arg) = args[i].to_str() else {
@@ -193,7 +225,17 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
             "--config" => {
                 i += 1;
                 let val = args.get(i).ok_or("--config requires a path")?;
-                config = Some(PathBuf::from(val));
+                load_opts.config_path = Some(PathBuf::from(val));
+            }
+            "--policy-dir" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or("--policy-dir requires a directory path")?;
+                load_opts.policy_dirs.push(PathBuf::from(val));
+            }
+            "--allow-repo-config" => {
+                load_opts.allow_repo_config = true;
             }
             other if other.starts_with("--flavour=") || other.starts_with("--flavor=") => {
                 let (_, val) = other.split_once('=').unwrap();
@@ -201,7 +243,11 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
             }
             other if other.starts_with("--config=") => {
                 let (_, val) = other.split_once('=').unwrap();
-                config = Some(PathBuf::from(val));
+                load_opts.config_path = Some(PathBuf::from(val));
+            }
+            other if other.starts_with("--policy-dir=") => {
+                let (_, val) = other.split_once('=').unwrap();
+                load_opts.policy_dirs.push(PathBuf::from(val));
             }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option: {other}"));
@@ -216,7 +262,7 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
     Ok(Command::Hook {
         flavour,
         hint_only,
-        config,
+        load_opts,
     })
 }
 
@@ -235,10 +281,23 @@ fn read_capped_stdin() -> Result<String, String> {
     String::from_utf8(buf).map_err(|e| format!("stdin is not valid UTF-8: {e}"))
 }
 
-fn run_check(config_path: &Path) -> i32 {
-    match config::load_config(config_path) {
+fn run_check(load_opts: &LoadOptions) -> i32 {
+    match policy_pack::load_layered_config(load_opts) {
         Ok(compiled) => {
-            println!("OK: {} ({})", config_path.display(), compiled.summary());
+            println!(
+                "OK: {} layer(s) loaded ({})",
+                compiled.layers.len(),
+                compiled.summary()
+            );
+            for layer in &compiled.layers {
+                println!(
+                    "  [{}] {} ({}/{} rules enabled)",
+                    layer.kind,
+                    layer.path.display(),
+                    layer.enabled_rules,
+                    layer.total_rules
+                );
+            }
             0
         }
         Err(msg) => {
@@ -248,8 +307,8 @@ fn run_check(config_path: &Path) -> i32 {
     }
 }
 
-fn run_test(config_path: &Path, fixtures_path: &Path) -> i32 {
-    let engine = match Engine::from_file(config_path) {
+fn run_test(load_opts: &LoadOptions, fixtures_path: &Path) -> i32 {
+    let engine = match Engine::from_options(load_opts) {
         Ok(e) => e,
         Err(msg) => {
             eprintln!("agent-guard: {msg}");
@@ -299,11 +358,14 @@ fn main() {
             print!("{HELP}");
             process::exit(0);
         }
-        Command::Check { config } => {
-            process::exit(run_check(&config));
+        Command::Check { load_opts } => {
+            process::exit(run_check(&load_opts));
         }
-        Command::Test { config, fixtures } => {
-            process::exit(run_test(&config, &fixtures));
+        Command::Test {
+            load_opts,
+            fixtures,
+        } => {
+            process::exit(run_test(&load_opts, &fixtures));
         }
         Command::Hookgen { rest } => {
             process::exit(agent_guard::hookgen::run_cli(&rest));
@@ -321,21 +383,18 @@ fn main() {
         Command::Hook {
             flavour,
             hint_only,
-            config,
+            load_opts,
         } => {
             if protocol::is_disabled() {
                 process::exit(0);
             }
 
-            let engine = match config.as_deref() {
-                Some(cfg_path) => match Engine::from_file(cfg_path) {
-                    Ok(e) => e,
-                    Err(msg) => {
-                        eprintln!("agent-guard: {msg}");
-                        process::exit(2);
-                    }
-                },
-                None => Engine::default(),
+            let engine = match Engine::from_options(&load_opts) {
+                Ok(e) => e,
+                Err(msg) => {
+                    eprintln!("agent-guard: {msg}");
+                    process::exit(2);
+                }
             };
 
             let raw = match read_capped_stdin() {
