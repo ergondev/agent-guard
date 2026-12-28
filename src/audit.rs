@@ -59,6 +59,9 @@ pub struct EvaluationReport {
     pub rule_id: Option<String>,
     pub plugin_id: Option<String>,
     pub gate_id: Option<String>,
+    /// Trusted reason/context text originating strictly from declarative config rules.
+    /// Never populated from external plugins, parser errors, or built-in path details.
+    pub rule_reason: Option<String>,
     pub unparseable: bool,
 }
 
@@ -96,15 +99,12 @@ impl EvaluationReport {
                 None => format!("policy plugin returned {}", self.decision_label()),
             },
             DecisionSource::Rule => {
-                let configured = match &self.decision {
-                    Decision::Deny { reason }
-                    | Decision::Ask { reason }
-                    | Decision::Rewrite { reason, .. }
-                    | Decision::BlockStop { reason, .. } => reason.as_str(),
-                    Decision::Context { context } => context.as_str(),
-                    Decision::Allow => "",
-                };
-                if !configured.trim().is_empty() {
+                if let Some(configured) = self
+                    .rule_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     configured.to_string()
                 } else if let Some(rid) = self.rule_id.as_deref() {
                     format!("matched rule '{rid}'")
@@ -167,10 +167,15 @@ impl DecisionEvent {
                 Some(cleaned)
             }
         };
-        let gate_id = report.gate_id.clone().or_else(|| match &report.decision {
-            Decision::BlockStop { gate_id, .. } => gate_id.clone(),
-            _ => None,
-        });
+        let gate_id = report
+            .gate_id
+            .as_deref()
+            .or(match &report.decision {
+                Decision::BlockStop { gate_id, .. } => gate_id.as_deref(),
+                _ => None,
+            })
+            .filter(|g| crate::plugin::is_valid_gate_id(g))
+            .map(ToString::to_string);
 
         Self {
             schema_version: DECISION_EVENT_SCHEMA_VERSION.to_string(),
@@ -401,6 +406,17 @@ fn append_jsonl_safely(path: &Path, event: &DecisionEvent) -> Result<(), String>
         }
     }
 
+    #[cfg(unix)]
+    {
+        // Ignore SIGXFSZ so writes exceeding RLIMIT_FSIZE (ulimit -f) return EFBIG
+        // instead of terminating the hook process with signal 25 (exit status 153),
+        // which would lose a deny exit code (2) in exit-code-based adapters.
+        // SAFETY: Setting SIGXFSZ to SIG_IGN is standard POSIX and async-signal-safe.
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        }
+    }
+
     file.write_all(line.as_bytes())
         .map_err(|e| format!("failed to write audit log '{}': {e}", path.display()))?;
     Ok(())
@@ -489,6 +505,7 @@ mod tests {
             rule_id: None,
             plugin_id: None,
             gate_id: None,
+            rule_reason: None,
             unparseable: false,
         };
         let event =
@@ -535,6 +552,7 @@ mod tests {
             rule_id: Some("r1".into()),
             plugin_id: None,
             gate_id: None,
+            rule_reason: Some("blocked".into()),
             unparseable: false,
         };
         let event =
@@ -626,6 +644,7 @@ mod tests {
             rule_id: None,
             plugin_id: None,
             gate_id: None,
+            rule_reason: None,
             unparseable: true,
         };
         assert_eq!(
@@ -642,6 +661,7 @@ mod tests {
             rule_id: None,
             plugin_id: None,
             gate_id: None,
+            rule_reason: None,
             unparseable: false,
         };
         assert_eq!(
@@ -658,6 +678,7 @@ mod tests {
             rule_id: None,
             plugin_id: Some("p1".into()),
             gate_id: None,
+            rule_reason: None,
             unparseable: false,
         };
         assert_eq!(

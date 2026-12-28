@@ -563,3 +563,204 @@ reason = "advisory note"
     assert!(allowed_sources.contains(&obj["source"].as_str().unwrap()));
     assert!(!allowed_sources.contains(&"disabled"));
 }
+
+#[cfg(unix)]
+#[test]
+fn rule_and_plugin_context_never_leaks_plugin_text_and_invalid_gate_id_is_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_dir("r2-redaction-gate");
+    let cfg = dir.join("agent-guard.toml");
+    let log_path = dir.join("decisions.jsonl");
+    let ctx_plugin = dir.join("ctx-plugin.sh");
+    let gate_plugin = dir.join("gate-plugin.sh");
+
+    fs::write(
+        &ctx_plugin,
+        r#"#!/bin/sh
+cat >/dev/null
+printf '{"decision":"context","context":"plugin saw SECRET_PLUGIN_CTX_999"}\n'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&ctx_plugin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        &gate_plugin,
+        r#"#!/bin/sh
+cat >/dev/null
+printf '{"decision":"block_stop","gate_id":"bad gate SECRET_GATE_999","reason":"blocked"}\n'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&gate_plugin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        &cfg,
+        format!(
+            r#"
+version = 1
+
+[[rules]]
+id = "ctx-echo"
+events = ["PreToolUse"]
+tools = ["Bash"]
+command_head = ["echo"]
+action = "context"
+reason = "trusted rule advisory"
+
+[[plugins]]
+id = "ctx-p"
+command = "{ctx}"
+events = ["PreToolUse"]
+tools = ["Bash"]
+timeout_ms = 2000
+
+[[plugins]]
+id = "gate-p"
+command = "{gate}"
+events = ["Stop"]
+timeout_ms = 2000
+"#,
+            ctx = ctx_plugin.display(),
+            gate = gate_plugin.display(),
+        ),
+    )
+    .unwrap();
+
+    let cfg_s = cfg.to_string_lossy().into_owned();
+    let log_s = log_path.to_string_lossy().into_owned();
+
+    // 1. Both declarative rule AND plugin return context; audit log must keep only trusted rule reason.
+    let (code, stdout, _) = run_hook(
+        &[
+            "--config",
+            &cfg_s,
+            "--audit-log",
+            &log_s,
+            "--flavour",
+            "decision",
+        ],
+        r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo hi"}}"#,
+        &[],
+    );
+    assert_eq!(code, 0);
+    assert!(stdout.contains("trusted rule advisory"));
+    assert!(stdout.contains("SECRET_PLUGIN_CTX_999"));
+
+    // 2. Plugin returning invalid gate_id with spaces/secret is rejected and never logged.
+    let (code, _, _) = run_hook(
+        &[
+            "--config",
+            &cfg_s,
+            "--audit-log",
+            &log_s,
+            "--flavour",
+            "foundry-v1",
+            "--event",
+            "Stop",
+        ],
+        r#"{"hook_event_name":"Stop","stop_hook_active":false}"#,
+        &[],
+    );
+    assert_eq!(code, 0);
+
+    let raw = fs::read_to_string(&log_path).unwrap();
+    assert!(
+        !raw.contains("SECRET_PLUGIN_CTX_999"),
+        "plugin context leaked into audit log: {raw}"
+    );
+    assert!(
+        !raw.contains("SECRET_GATE_999"),
+        "invalid plugin gate_id leaked into audit log: {raw}"
+    );
+    let lines: Vec<DecisionEvent> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].source, DecisionSource::Rule);
+    assert_eq!(lines[0].reason.as_deref(), Some("trusted rule advisory"));
+    assert_eq!(lines[1].source, DecisionSource::Plugin);
+    assert_eq!(lines[1].gate_id, None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn sigxfsz_during_audit_write_preserves_deny_exit_code_2() {
+    use std::os::unix::process::CommandExt;
+
+    let dir = unique_dir("sigxfsz");
+    let cfg = dir.join("agent-guard.toml");
+    let log_path = dir.join("decisions.jsonl");
+
+    fs::write(
+        &cfg,
+        r#"
+version = 1
+
+[[rules]]
+id = "deny-echo"
+events = ["PreToolUse"]
+tools = ["Bash"]
+command_head = ["echo"]
+action = "deny"
+reason = "echo denied"
+"#,
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(bin());
+    cmd.args([
+        "--config",
+        &cfg.to_string_lossy(),
+        "--audit-log",
+        &log_path.to_string_lossy(),
+        "--flavour",
+        "exit2",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    // Set RLIMIT_FSIZE to 1 byte so writing the audit JSONL line triggers SIGXFSZ / EFBIG.
+    // SAFETY: setrlimit is async-signal-safe and called in child before exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            let lim = libc::rlimit {
+                rlim_cur: 1,
+                rlim_max: 1,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &lim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = cmd.spawn().expect("spawn agent-guard");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo hi"}}"#,
+        )
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "deny exit code 2 must be preserved under RLIMIT_FSIZE (stdout={}, stderr={})",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("echo denied"),
+        "expected deny reason on stderr"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

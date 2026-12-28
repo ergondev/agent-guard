@@ -107,7 +107,7 @@ The `raw` field carries the full hook payload so plugins can inspect lifecycle f
 
 Valid `decision` values are `"allow"`, `"deny"`, `"ask"`, `"context"`, `"block_stop"`, and `"rewrite"`:
 
-- `"block_stop"` requires a non-empty `reason` and accepts an optional non-blank `gate_id` (max 128 characters, no control characters). Passing `gate_id` on any other decision is rejected.
+- `"block_stop"` requires a non-empty `reason` and accepts an optional `gate_id` matching `^[A-Za-z0-9._:/-]{1,128}$`. Passing `gate_id` on any other decision is rejected.
 - `"rewrite"` is only valid on `PreToolUse`, requires `updated_input` to be a JSON object, and accepts an optional `reason`. Passing `updated_input` on any other decision is rejected.
 - Rewritten inputs are re-evaluated against all built-in guards and declarative `[[rules]]` (including unparseable shell checks); a `deny` or `ask` from re-evaluation overrides the rewrite.
 - If multiple plugins return conflicting `rewrite` payloads (different `updated_input`), `agent-guard` escalates to `ask`.

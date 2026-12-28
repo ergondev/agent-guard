@@ -101,6 +101,7 @@ impl Engine {
                 rule_id: None,
                 plugin_id: None,
                 gate_id: None,
+                rule_reason: None,
                 unparseable,
             };
         }
@@ -119,6 +120,7 @@ impl Engine {
         // already denied this call: no plugin can override a deny, and skipping plugins ensures
         // a slow or hanging plugin can never risk losing an existing deny.
         if let Some(hit) = deny {
+            let rule_reason = (hit.source == DecisionSource::Rule).then(|| hit.reason.clone());
             return EvaluationReport {
                 decision: Decision::Deny { reason: hit.reason },
                 source: hit.source,
@@ -126,6 +128,7 @@ impl Engine {
                 rule_id: hit.rule_id,
                 plugin_id: hit.plugin_id,
                 gate_id: None,
+                rule_reason,
                 unparseable,
             };
         }
@@ -249,6 +252,7 @@ impl Engine {
 
         // Deterministic precedence: deny > block_stop > ask > rewrite > context > allow.
         if let Some(hit) = deny {
+            let rule_reason = (hit.source == DecisionSource::Rule).then(|| hit.reason.clone());
             EvaluationReport {
                 decision: Decision::Deny { reason: hit.reason },
                 source: hit.source,
@@ -256,6 +260,7 @@ impl Engine {
                 rule_id: hit.rule_id,
                 plugin_id: hit.plugin_id,
                 gate_id: None,
+                rule_reason,
                 unparseable,
             }
         } else if let Some(hit) = block_stop {
@@ -269,9 +274,11 @@ impl Engine {
                 rule_id: None,
                 plugin_id: Some(hit.plugin_id),
                 gate_id: hit.gate_id,
+                rule_reason: None,
                 unparseable,
             }
         } else if let Some(hit) = ask {
+            let rule_reason = (hit.source == DecisionSource::Rule).then(|| hit.reason.clone());
             EvaluationReport {
                 decision: Decision::Ask { reason: hit.reason },
                 source: hit.source,
@@ -279,6 +286,7 @@ impl Engine {
                 rule_id: hit.rule_id,
                 plugin_id: hit.plugin_id,
                 gate_id: None,
+                rule_reason,
                 unparseable,
             }
         } else if let Some(rw) = rewrite {
@@ -310,6 +318,7 @@ impl Engine {
                 false,
             );
             if let Some(hit) = rw_eval.deny {
+                let rule_reason = (hit.source == DecisionSource::Rule).then(|| hit.reason.clone());
                 EvaluationReport {
                     decision: Decision::Deny { reason: hit.reason },
                     source: hit.source,
@@ -317,9 +326,11 @@ impl Engine {
                     rule_id: hit.rule_id,
                     plugin_id: Some(rw.plugin_id),
                     gate_id: None,
+                    rule_reason,
                     unparseable: rw_unparseable,
                 }
             } else if let Some(hit) = rw_eval.ask {
+                let rule_reason = (hit.source == DecisionSource::Rule).then(|| hit.reason.clone());
                 EvaluationReport {
                     decision: Decision::Ask { reason: hit.reason },
                     source: hit.source,
@@ -327,6 +338,7 @@ impl Engine {
                     rule_id: hit.rule_id,
                     plugin_id: Some(rw.plugin_id),
                     gate_id: None,
+                    rule_reason,
                     unparseable: rw_unparseable,
                 }
             } else {
@@ -340,6 +352,7 @@ impl Engine {
                     rule_id: None,
                     plugin_id: Some(rw.plugin_id),
                     gate_id: None,
+                    rule_reason: None,
                     unparseable: rw_unparseable,
                 }
             }
@@ -348,6 +361,17 @@ impl Engine {
             let source = first.source;
             let rule_id = first.rule_id.clone();
             let plugin_id = first.plugin_id.clone();
+            let rule_only_ctx = contexts
+                .iter()
+                .filter(|c| c.source == DecisionSource::Rule)
+                .map(|c| c.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let rule_reason = if source == DecisionSource::Rule && !rule_only_ctx.is_empty() {
+                Some(rule_only_ctx)
+            } else {
+                None
+            };
             let joined = contexts
                 .into_iter()
                 .map(|c| c.text)
@@ -360,6 +384,7 @@ impl Engine {
                 rule_id,
                 plugin_id,
                 gate_id: None,
+                rule_reason,
                 unparseable,
             }
         } else if let Some(rule_id) = explicit_allow_rule {
@@ -370,6 +395,7 @@ impl Engine {
                 rule_id: Some(rule_id),
                 plugin_id: None,
                 gate_id: None,
+                rule_reason: None,
                 unparseable,
             }
         } else if let Some(plugin_id) = explicit_allow_plugin {
@@ -380,6 +406,7 @@ impl Engine {
                 rule_id: None,
                 plugin_id: Some(plugin_id),
                 gate_id: None,
+                rule_reason: None,
                 unparseable,
             }
         } else {
@@ -390,6 +417,7 @@ impl Engine {
                 rule_id: None,
                 plugin_id: None,
                 gate_id: None,
+                rule_reason: None,
                 unparseable,
             }
         }
