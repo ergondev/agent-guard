@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ergondev.org/schemas/agent-guard-plugin-v1.schema.json",
+  "title": "agent-guard.plugin.v1",
+  "description": "Wire protocol v1 for external subprocess policy plugins invoked by agent-guard.",
+  "$defs": {
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "event",
+        "tool",
+        "input",
+        "cwd",
+        "commands",
+        "unparseable",
+        "raw"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": 1
+        },
+        "event": {
+          "type": "string",
+          "enum": [
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolUseFailure",
+            "SessionStart",
+            "PreInvocation",
+            "Stop"
+          ]
+        },
+        "tool": {
+          "type": "string"
+        },
+        "input": {
+          "type": "object"
+        },
+        "cwd": {
+          "type": ["string", "null"]
+        },
+        "commands": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["argv", "cwd", "raw", "redirections"],
+            "properties": {
+              "argv": {
+                "type": "array",
+                "items": { "type": "string" }
+              },
+              "cwd": { "type": ["string", "null"] },
+              "raw": { "type": "string" },
+              "redirections": {
+                "type": "array",
+                "items": { "type": "object" }
+              }
+            }
+          }
+        },
+        "unparseable": {
+          "type": "boolean"
+        },
+        "raw": {
+          "type": "object"
+        }
+      }
+    },
+    "response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decision"],
+      "properties": {
+        "decision": {
+          "type": "string",
+          "enum": ["allow", "deny", "ask", "context", "rewrite", "block_stop"]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "context": {
+          "type": "string"
+        },
+        "gate_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "updated_input": {
+          "type": "object"
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "decision": { "const": "block_stop" } } },
+          "then": { "required": ["reason"] }
+        },
+        {
+          "if": { "properties": { "decision": { "const": "rewrite" } } },
+          "then": { "required": ["updated_input"] }
+        }
+      ]
+    }
+  }
+}

@@ -2,6 +2,7 @@
 //! fast-allow checks, and priority-ordered declarative rules with deterministic
 //! `deny > ask > allow` precedence.
 
+use crate::audit::{DecisionSource, EvaluationReport};
 use crate::config::{
     CompiledConfig, CompiledRule, GuardAction, RuleAction, UnparseableAction, load_config,
     parse_config,
@@ -65,40 +66,63 @@ impl Engine {
 
     /// Evaluate a normalised [`HookRequest`] and return a deterministic [`Decision`].
     pub fn evaluate(&self, request: &HookRequest) -> Decision {
-        let mut deny_reason: Option<String> = None;
-        let mut block_stop: Option<(String, Option<String>)> = None;
-        let mut ask_reason: Option<String> = None;
-        let mut rewrite: Option<(Value, String)> = None;
-        let mut contexts: Vec<String> = Vec::new();
+        self.evaluate_with_report(request).decision
+    }
+
+    /// Evaluate a normalised [`HookRequest`] and return a structured [`EvaluationReport`]
+    /// containing both the [`Decision`] and attribution metadata for audit/diagnostics.
+    pub fn evaluate_with_report(&self, request: &HookRequest) -> EvaluationReport {
+        let mut deny: Option<ReasonHit> = None;
+        let mut block_stop: Option<BlockStopHit> = None;
+        let mut ask: Option<ReasonHit> = None;
+        let mut rewrite: Option<RewriteHit> = None;
+        let mut contexts: Vec<ContextHit> = Vec::new();
 
         let raw_command = protocol::command_of(&request.tool_input);
         let parsed: Option<ParseResult> = raw_command
             .as_deref()
             .map(|cmd| parse::parse_shell_command(cmd, Some(&request.cwd), None));
+        let unparseable = parsed.as_ref().is_some_and(|p| p.unparseable);
 
         let has_matching_plugin = self.config.plugins.iter().any(|p| p.matches(request));
-        let (static_deny, static_ask, static_contexts, fast_allowed) = self.evaluate_static_checks(
+        let static_eval = self.evaluate_static_checks(
             request,
             raw_command.as_deref(),
             parsed.as_ref(),
             !has_matching_plugin,
         );
-        if fast_allowed {
-            return Decision::Allow;
+        if static_eval.fast_allowed {
+            return EvaluationReport {
+                decision: Decision::Allow,
+                source: DecisionSource::FastAllow,
+                guard: None,
+                rule_id: None,
+                plugin_id: None,
+                gate_id: None,
+                unparseable,
+            };
         }
-        if let Some(reason) = static_deny {
-            record_deny(&mut deny_reason, reason);
+        if let Some(hit) = static_eval.deny {
+            record_hit(&mut deny, hit);
         }
-        if let Some(reason) = static_ask {
-            record_ask(&mut ask_reason, reason);
+        if let Some(hit) = static_eval.ask {
+            record_hit(&mut ask, hit);
         }
-        contexts.extend(static_contexts);
+        contexts.extend(static_eval.contexts);
 
         // Short-circuit before spawning external plugins if a built-in guard or declarative rule
         // already denied this call: no plugin can override a deny, and skipping plugins ensures
         // a slow or hanging plugin can never risk losing an existing deny.
-        if let Some(reason) = deny_reason {
-            return Decision::Deny { reason };
+        if let Some(hit) = deny {
+            return EvaluationReport {
+                decision: Decision::Deny { reason: hit.reason },
+                source: hit.source,
+                guard: hit.guard,
+                rule_id: hit.rule_id,
+                plugin_id: hit.plugin_id,
+                gate_id: None,
+                unparseable,
+            };
         }
 
         // Evaluate matching external subprocess policy plugins within a shared wall-clock budget.
@@ -133,9 +157,9 @@ impl Engine {
                         }
                         match pdec {
                             PluginDecision::Deny { reason, context } => {
-                                record_deny(&mut deny_reason, reason);
+                                record_hit(&mut deny, ReasonHit::plugin(plugin.id.clone(), reason));
                                 if let Some(ctx) = context {
-                                    contexts.push(ctx);
+                                    contexts.push(ContextHit::plugin(plugin.id.clone(), ctx));
                                 }
                                 break;
                             }
@@ -145,16 +169,20 @@ impl Engine {
                                 context,
                             } => {
                                 if block_stop.is_none() {
-                                    block_stop = Some((reason, gate_id));
+                                    block_stop = Some(BlockStopHit {
+                                        reason,
+                                        gate_id,
+                                        plugin_id: plugin.id.clone(),
+                                    });
                                 }
                                 if let Some(ctx) = context {
-                                    contexts.push(ctx);
+                                    contexts.push(ContextHit::plugin(plugin.id.clone(), ctx));
                                 }
                             }
                             PluginDecision::Ask { reason, context } => {
-                                record_ask(&mut ask_reason, reason);
+                                record_hit(&mut ask, ReasonHit::plugin(plugin.id.clone(), reason));
                                 if let Some(ctx) = context {
-                                    contexts.push(ctx);
+                                    contexts.push(ContextHit::plugin(plugin.id.clone(), ctx));
                                 }
                             }
                             PluginDecision::Rewrite {
@@ -163,50 +191,93 @@ impl Engine {
                                 context,
                             } => {
                                 match &rewrite {
-                                    Some((prev_input, _)) if prev_input != &updated_input => {
-                                        record_ask(
-                                            &mut ask_reason,
-                                            "conflicting input rewrites returned by multiple policy plugins".into(),
+                                    Some(prev) if prev.updated_input != updated_input => {
+                                        record_hit(
+                                            &mut ask,
+                                            ReasonHit::plugin(
+                                                plugin.id.clone(),
+                                                "conflicting input rewrites returned by multiple policy plugins".into(),
+                                            ),
                                         );
                                     }
                                     None => {
-                                        rewrite = Some((updated_input, reason));
+                                        rewrite = Some(RewriteHit {
+                                            updated_input,
+                                            reason,
+                                            plugin_id: plugin.id.clone(),
+                                        });
                                     }
                                     _ => {}
                                 }
                                 if let Some(ctx) = context {
-                                    contexts.push(ctx);
+                                    contexts.push(ContextHit::plugin(plugin.id.clone(), ctx));
                                 }
                             }
                             PluginDecision::Context { context } => {
-                                contexts.push(context);
+                                contexts.push(ContextHit::plugin(plugin.id.clone(), context));
                             }
                             PluginDecision::Allow { context } => {
                                 if let Some(ctx) = context {
-                                    contexts.push(ctx);
+                                    contexts.push(ContextHit::plugin(plugin.id.clone(), ctx));
                                 }
                             }
                         }
                     }
                 }
                 Err(err) => {
-                    record_ask(&mut ask_reason, err);
+                    record_hit(
+                        &mut ask,
+                        ReasonHit {
+                            reason: err,
+                            source: DecisionSource::Plugin,
+                            guard: None,
+                            rule_id: None,
+                            plugin_id: None,
+                        },
+                    );
                 }
             }
         }
 
         // Deterministic precedence: deny > block_stop > ask > rewrite > context > allow.
-        if let Some(reason) = deny_reason {
-            Decision::Deny { reason }
-        } else if let Some((reason, gate_id)) = block_stop {
-            Decision::BlockStop { reason, gate_id }
-        } else if let Some(reason) = ask_reason {
-            Decision::Ask { reason }
-        } else if let Some((updated_input, reason)) = rewrite {
+        if let Some(hit) = deny {
+            EvaluationReport {
+                decision: Decision::Deny { reason: hit.reason },
+                source: hit.source,
+                guard: hit.guard,
+                rule_id: hit.rule_id,
+                plugin_id: hit.plugin_id,
+                gate_id: None,
+                unparseable,
+            }
+        } else if let Some(hit) = block_stop {
+            EvaluationReport {
+                decision: Decision::BlockStop {
+                    reason: hit.reason,
+                    gate_id: hit.gate_id.clone(),
+                },
+                source: DecisionSource::Plugin,
+                guard: None,
+                rule_id: None,
+                plugin_id: Some(hit.plugin_id),
+                gate_id: hit.gate_id,
+                unparseable,
+            }
+        } else if let Some(hit) = ask {
+            EvaluationReport {
+                decision: Decision::Ask { reason: hit.reason },
+                source: hit.source,
+                guard: hit.guard,
+                rule_id: hit.rule_id,
+                plugin_id: hit.plugin_id,
+                gate_id: None,
+                unparseable,
+            }
+        } else if let Some(rw) = rewrite {
             // Re-evaluate the rewritten input against all built-in guards and declarative rules
             // (including input alias normalisation and unparseable shell checks) so a plugin
             // rewrite can never bypass policy.
-            let mut normalised_input = updated_input.clone();
+            let mut normalised_input = rw.updated_input.clone();
             if let Some(map) = normalised_input.as_object_mut() {
                 protocol::apply_input_aliases(map);
             }
@@ -222,28 +293,77 @@ impl Engine {
             let rewritten_parsed = rewritten_cmd
                 .as_deref()
                 .map(|cmd| parse::parse_shell_command(cmd, Some(&rewritten_req.cwd), None));
-            let (rw_deny, rw_ask, _, _) = self.evaluate_static_checks(
+            let rw_unparseable =
+                unparseable || rewritten_parsed.as_ref().is_some_and(|p| p.unparseable);
+            let rw_eval = self.evaluate_static_checks(
                 &rewritten_req,
                 rewritten_cmd.as_deref(),
                 rewritten_parsed.as_ref(),
                 false,
             );
-            if let Some(deny) = rw_deny {
-                Decision::Deny { reason: deny }
-            } else if let Some(ask) = rw_ask {
-                Decision::Ask { reason: ask }
+            if let Some(hit) = rw_eval.deny {
+                EvaluationReport {
+                    decision: Decision::Deny { reason: hit.reason },
+                    source: hit.source,
+                    guard: hit.guard,
+                    rule_id: hit.rule_id,
+                    plugin_id: Some(rw.plugin_id),
+                    gate_id: None,
+                    unparseable: rw_unparseable,
+                }
+            } else if let Some(hit) = rw_eval.ask {
+                EvaluationReport {
+                    decision: Decision::Ask { reason: hit.reason },
+                    source: hit.source,
+                    guard: hit.guard,
+                    rule_id: hit.rule_id,
+                    plugin_id: Some(rw.plugin_id),
+                    gate_id: None,
+                    unparseable: rw_unparseable,
+                }
             } else {
-                Decision::Rewrite {
-                    updated_input,
-                    reason,
+                EvaluationReport {
+                    decision: Decision::Rewrite {
+                        updated_input: rw.updated_input,
+                        reason: rw.reason,
+                    },
+                    source: DecisionSource::Plugin,
+                    guard: None,
+                    rule_id: None,
+                    plugin_id: Some(rw.plugin_id),
+                    gate_id: None,
+                    unparseable: rw_unparseable,
                 }
             }
         } else if !contexts.is_empty() {
-            Decision::Context {
-                context: contexts.join("\n"),
+            let first = &contexts[0];
+            let source = first.source;
+            let rule_id = first.rule_id.clone();
+            let plugin_id = first.plugin_id.clone();
+            let joined = contexts
+                .into_iter()
+                .map(|c| c.text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            EvaluationReport {
+                decision: Decision::Context { context: joined },
+                source,
+                guard: None,
+                rule_id,
+                plugin_id,
+                gate_id: None,
+                unparseable,
             }
         } else {
-            Decision::Allow
+            EvaluationReport {
+                decision: Decision::Allow,
+                source: DecisionSource::Default,
+                guard: None,
+                rule_id: None,
+                plugin_id: None,
+                gate_id: None,
+                unparseable,
+            }
         }
     }
 
@@ -253,10 +373,10 @@ impl Engine {
         raw_command: Option<&str>,
         parsed: Option<&ParseResult>,
         allow_fast_bypass: bool,
-    ) -> (Option<String>, Option<String>, Vec<String>, bool) {
-        let mut deny_reason: Option<String> = None;
-        let mut ask_reason: Option<String> = None;
-        let mut contexts: Vec<String> = Vec::new();
+    ) -> StaticEval {
+        let mut deny: Option<ReasonHit> = None;
+        let mut ask: Option<ReasonHit> = None;
+        let mut contexts: Vec<ContextHit> = Vec::new();
 
         // 1. Handle unparseable shell commands fail-closed according to defaults.on_unparseable.
         let is_unparseable = parsed.is_some_and(|p| p.unparseable);
@@ -268,9 +388,16 @@ impl Engine {
                 .as_deref()
                 .unwrap_or("shell command could not be parsed safely");
             let msg = format!("unparseable shell command: {detail}");
+            let hit = ReasonHit {
+                reason: msg,
+                source: DecisionSource::Unparseable,
+                guard: None,
+                rule_id: None,
+                plugin_id: None,
+            };
             match self.config.defaults.on_unparseable {
-                UnparseableAction::Deny => record_deny(&mut deny_reason, msg),
-                UnparseableAction::Ask => record_ask(&mut ask_reason, msg),
+                UnparseableAction::Deny => record_hit(&mut deny, hit),
+                UnparseableAction::Ask => record_hit(&mut ask, hit),
                 UnparseableAction::Allow => {}
             }
         }
@@ -288,9 +415,16 @@ impl Engine {
         ];
         for hit in hits.into_iter().flatten() {
             builtin_hit = true;
+            let rh = ReasonHit {
+                reason: hit.reason,
+                source: DecisionSource::Builtin,
+                guard: Some(hit.guard.to_string()),
+                rule_id: None,
+                plugin_id: None,
+            };
             match hit.action {
-                GuardAction::Deny => record_deny(&mut deny_reason, hit.reason),
-                GuardAction::Ask => record_ask(&mut ask_reason, hit.reason),
+                GuardAction::Deny => record_hit(&mut deny, rh),
+                GuardAction::Ask => record_hit(&mut ask, rh),
             }
         }
 
@@ -301,7 +435,12 @@ impl Engine {
             && !is_unparseable
             && self.matches_fast_allow(request, parsed)
         {
-            return (None, None, Vec::new(), true);
+            return StaticEval {
+                deny: None,
+                ask: None,
+                contexts: Vec::new(),
+                fast_allowed: true,
+            };
         }
 
         // 4. Evaluate declarative rules (pre-sorted by priority descending).
@@ -320,19 +459,36 @@ impl Engine {
             } else {
                 rule.reason.clone()
             };
+            let rh = ReasonHit {
+                reason,
+                source: DecisionSource::Rule,
+                guard: None,
+                rule_id: Some(rule.id.clone()),
+                plugin_id: None,
+            };
             match rule.action {
-                RuleAction::Deny => record_deny(&mut deny_reason, reason),
-                RuleAction::Ask => record_ask(&mut ask_reason, reason),
+                RuleAction::Deny => record_hit(&mut deny, rh),
+                RuleAction::Ask => record_hit(&mut ask, rh),
                 RuleAction::Context => {
                     if !rule.reason.is_empty() {
-                        contexts.push(rule.reason.clone());
+                        contexts.push(ContextHit {
+                            text: rule.reason.clone(),
+                            source: DecisionSource::Rule,
+                            rule_id: Some(rule.id.clone()),
+                            plugin_id: None,
+                        });
                     }
                 }
                 RuleAction::Allow => {}
             }
         }
 
-        (deny_reason, ask_reason, contexts, false)
+        StaticEval {
+            deny,
+            ask,
+            contexts,
+            fast_allowed: false,
+        }
     }
 
     fn matches_fast_allow(&self, request: &HookRequest, parsed: Option<&ParseResult>) -> bool {
@@ -366,15 +522,66 @@ impl Engine {
     }
 }
 
-fn record_deny(slot: &mut Option<String>, reason: String) {
-    if slot.is_none() {
-        *slot = Some(reason);
+struct ReasonHit {
+    reason: String,
+    source: DecisionSource,
+    guard: Option<String>,
+    rule_id: Option<String>,
+    plugin_id: Option<String>,
+}
+
+impl ReasonHit {
+    fn plugin(plugin_id: String, reason: String) -> Self {
+        Self {
+            reason,
+            source: DecisionSource::Plugin,
+            guard: None,
+            rule_id: None,
+            plugin_id: Some(plugin_id),
+        }
     }
 }
 
-fn record_ask(slot: &mut Option<String>, reason: String) {
+struct BlockStopHit {
+    reason: String,
+    gate_id: Option<String>,
+    plugin_id: String,
+}
+
+struct RewriteHit {
+    updated_input: Value,
+    reason: String,
+    plugin_id: String,
+}
+
+struct ContextHit {
+    text: String,
+    source: DecisionSource,
+    rule_id: Option<String>,
+    plugin_id: Option<String>,
+}
+
+impl ContextHit {
+    fn plugin(plugin_id: String, text: String) -> Self {
+        Self {
+            text,
+            source: DecisionSource::Plugin,
+            rule_id: None,
+            plugin_id: Some(plugin_id),
+        }
+    }
+}
+
+struct StaticEval {
+    deny: Option<ReasonHit>,
+    ask: Option<ReasonHit>,
+    contexts: Vec<ContextHit>,
+    fast_allowed: bool,
+}
+
+fn record_hit(slot: &mut Option<ReasonHit>, hit: ReasonHit) {
     if slot.is_none() {
-        *slot = Some(reason);
+        *slot = Some(hit);
     }
 }
 

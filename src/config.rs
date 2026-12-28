@@ -165,11 +165,34 @@ pub struct GuardConfig {
     #[serde(default)]
     pub defaults: DefaultsConfig,
     #[serde(default)]
+    pub audit: AuditConfig,
+    #[serde(default)]
     pub builtins: BuiltinsConfig,
     #[serde(default)]
     pub rules: Vec<RuleConfig>,
     #[serde(default)]
     pub plugins: Vec<PluginConfig>,
+}
+
+/// Optional structured decision/audit event sink configuration (`[audit]`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditConfig {
+    /// Absolute (or `~/...`) path to a JSONL file receiving `agent-guard.decision-event.v1` events.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Whether to record `allow` decisions in addition to non-allow decisions (default: `true`).
+    #[serde(default = "default_true")]
+    pub include_allow: bool,
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            path: None,
+            include_allow: true,
+        }
+    }
 }
 
 /// Global engine defaults (`[defaults]`).
@@ -629,6 +652,7 @@ pub struct CompiledRule {
 pub struct CompiledConfig {
     pub version: Option<u32>,
     pub defaults: CompiledDefaults,
+    pub audit: AuditConfig,
     pub builtins: CompiledBuiltins,
     pub rules: Vec<CompiledRule>,
     pub plugins: Vec<CompiledPlugin>,
@@ -745,9 +769,25 @@ impl GuardConfig {
             compiled_plugins.push(compiled);
         }
 
+        // Validate [audit] path if configured.
+        let audit = if let Some(raw_path) = self.audit.path {
+            let validated = crate::audit::validate_audit_path(Path::new(&raw_path))
+                .map_err(|e| format!("invalid [audit] config: {e}"))?;
+            AuditConfig {
+                path: Some(validated.to_string_lossy().into_owned()),
+                include_allow: self.audit.include_allow,
+            }
+        } else {
+            AuditConfig {
+                path: None,
+                include_allow: self.audit.include_allow,
+            }
+        };
+
         Ok(CompiledConfig {
             version: self.version,
             defaults,
+            audit,
             builtins: CompiledBuiltins {
                 secret_read,
                 protected_paths,

@@ -1,5 +1,6 @@
 //! CLI entrypoint for `agent-guard`.
 
+use agent_guard::audit::{self, DecisionEvent};
 use agent_guard::engine::Engine;
 use agent_guard::policy_pack::{self, LoadOptions};
 use agent_guard::protocol::{self, Flavour, HookEvent, MAX_STDIN_BYTES, MAX_STOP_STDIN_BYTES};
@@ -38,12 +39,14 @@ OPTIONS:
     --config <PATH>       Path to base guard configuration file
     --policy-dir <DIR>    Additional policy pack directory (repeatable)
     --allow-repo-config   Opt in to loading repo-local .agent-guard.toml
+    --audit-log <PATH>    Append structured JSONL decision events to PATH
     --fixtures <PATH>     Path to JSON replay fixtures (used with `test`)
     -V, --version         Print version information
     -h, --help            Print this help message
 
 ENVIRONMENT:
     AGENT_GUARD_DISABLE=1          Disable hook guard checks and fail open
+    AGENT_GUARD_AUDIT_LOG          Absolute path to JSONL decision/audit log
     AGENT_GUARD_POLICY_DIRS        Colon-separated extra policy pack directories
     AGENT_GUARD_MANIFEST_OVERLAYS  Colon-separated manifest overlay JSON files
 ";
@@ -53,6 +56,7 @@ enum Command {
         flavour: Flavour,
         event: Option<String>,
         hint_only: bool,
+        audit_log: Option<PathBuf>,
         load_opts: LoadOptions,
     },
     Check {
@@ -219,6 +223,7 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
     let mut flavour = Flavour::Claude;
     let mut event: Option<String> = None;
     let mut hint_only = false;
+    let mut audit_log: Option<PathBuf> = None;
     let mut load_opts = LoadOptions::default();
     let mut i = 0;
     while i < args.len() {
@@ -260,6 +265,15 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
             "--allow-repo-config" => {
                 load_opts.allow_repo_config = true;
             }
+            "--audit-log" => {
+                i += 1;
+                let val = args.get(i).ok_or("--audit-log requires a path")?;
+                audit_log = Some(PathBuf::from(val));
+            }
+            other if other.starts_with("--audit-log=") => {
+                let (_, val) = other.split_once('=').unwrap();
+                audit_log = Some(PathBuf::from(val));
+            }
             other if other.starts_with("--event=") => {
                 let (_, val) = other.split_once('=').unwrap();
                 event = Some(validate_event_arg(val)?);
@@ -290,6 +304,7 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
         flavour,
         event,
         hint_only,
+        audit_log,
         load_opts,
     })
 }
@@ -410,6 +425,7 @@ fn main() {
             flavour,
             event,
             hint_only,
+            audit_log,
             load_opts,
         } => {
             if protocol::is_disabled() {
@@ -429,6 +445,15 @@ fn main() {
                     process::exit(2);
                 }
             };
+
+            let audit_sink =
+                match audit::resolve_audit_sink(audit_log.as_deref(), &engine.config().audit) {
+                    Ok(sink) => sink,
+                    Err(msg) => {
+                        eprintln!("agent-guard: {msg}");
+                        process::exit(2);
+                    }
+                };
 
             let raw = match read_capped_stdin(MAX_STOP_STDIN_BYTES) {
                 Ok(s) => s,
@@ -459,7 +484,24 @@ fn main() {
                 flavour,
                 hint_only,
                 event.as_deref(),
-                |req| engine.evaluate(req),
+                |req| {
+                    let started = std::time::Instant::now();
+                    let report = engine.evaluate_with_report(req);
+                    if let Some(ref sink) = audit_sink {
+                        let duration_ms =
+                            started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                        let audit_event = DecisionEvent::from_report(
+                            &req.event,
+                            &req.tool_name,
+                            flavour,
+                            &report,
+                            duration_ms,
+                        );
+                        // Audit writes are best-effort fail-open: never break hook enforcement.
+                        let _ = audit::emit_event(sink, &audit_event);
+                    }
+                    report.decision
+                },
             );
 
             if let Some(err) = output.stderr {
