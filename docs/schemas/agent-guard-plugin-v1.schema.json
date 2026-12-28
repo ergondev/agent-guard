@@ -3,6 +3,10 @@
   "$id": "https://ergondev.org/schemas/agent-guard-plugin-v1.schema.json",
   "title": "agent-guard.plugin.v1",
   "description": "Wire protocol v1 for external subprocess policy plugins invoked by agent-guard.",
+  "oneOf": [
+    { "$ref": "#/$defs/request" },
+    { "$ref": "#/$defs/response" }
+  ],
   "$defs": {
     "request": {
       "type": "object",
@@ -23,14 +27,8 @@
         },
         "event": {
           "type": "string",
-          "enum": [
-            "PreToolUse",
-            "PostToolUse",
-            "PostToolUseFailure",
-            "SessionStart",
-            "PreInvocation",
-            "Stop"
-          ]
+          "minLength": 1,
+          "description": "Normalised hook event name (e.g. PreToolUse, PostToolUse, PostToolUseFailure, SessionStart, PreInvocation, Stop, or lowercased custom event)."
         },
         "tool": {
           "type": "string"
@@ -78,27 +76,54 @@
           "enum": ["allow", "deny", "ask", "context", "rewrite", "block_stop"]
         },
         "reason": {
-          "type": "string"
+          "type": ["string", "null"]
         },
         "context": {
-          "type": "string"
+          "type": ["string", "null"]
         },
         "gate_id": {
-          "type": "string",
-          "minLength": 1
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
         },
         "updated_input": {
-          "type": "object"
+          "type": ["object", "null"]
         }
       },
       "allOf": [
         {
           "if": { "properties": { "decision": { "const": "block_stop" } } },
-          "then": { "required": ["reason"] }
+          "then": {
+            "required": ["reason"],
+            "properties": {
+              "reason": { "type": "string", "pattern": "\\S" },
+              "updated_input": { "type": "null" }
+            }
+          }
         },
         {
           "if": { "properties": { "decision": { "const": "rewrite" } } },
-          "then": { "required": ["updated_input"] }
+          "then": {
+            "required": ["updated_input"],
+            "properties": {
+              "updated_input": { "type": "object" },
+              "gate_id": { "type": "null" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "decision": { "enum": ["allow", "deny", "ask", "context"] }
+            }
+          },
+          "then": {
+            "properties": {
+              "gate_id": { "type": "null" },
+              "updated_input": { "type": "null" }
+            }
+          }
         }
       ]
     }

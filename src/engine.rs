@@ -77,6 +77,8 @@ impl Engine {
         let mut ask: Option<ReasonHit> = None;
         let mut rewrite: Option<RewriteHit> = None;
         let mut contexts: Vec<ContextHit> = Vec::new();
+        let mut explicit_allow_rule: Option<String> = None;
+        let mut explicit_allow_plugin: Option<String> = None;
 
         let raw_command = protocol::command_of(&request.tool_input);
         let parsed: Option<ParseResult> = raw_command
@@ -107,6 +109,9 @@ impl Engine {
         }
         if let Some(hit) = static_eval.ask {
             record_hit(&mut ask, hit);
+        }
+        if explicit_allow_rule.is_none() {
+            explicit_allow_rule = static_eval.allow_rule_id;
         }
         contexts.extend(static_eval.contexts);
 
@@ -217,6 +222,9 @@ impl Engine {
                                 contexts.push(ContextHit::plugin(plugin.id.clone(), context));
                             }
                             PluginDecision::Allow { context } => {
+                                if explicit_allow_plugin.is_none() {
+                                    explicit_allow_plugin = Some(plugin.id.clone());
+                                }
                                 if let Some(ctx) = context {
                                     contexts.push(ContextHit::plugin(plugin.id.clone(), ctx));
                                 }
@@ -354,6 +362,26 @@ impl Engine {
                 gate_id: None,
                 unparseable,
             }
+        } else if let Some(rule_id) = explicit_allow_rule {
+            EvaluationReport {
+                decision: Decision::Allow,
+                source: DecisionSource::Rule,
+                guard: None,
+                rule_id: Some(rule_id),
+                plugin_id: None,
+                gate_id: None,
+                unparseable,
+            }
+        } else if let Some(plugin_id) = explicit_allow_plugin {
+            EvaluationReport {
+                decision: Decision::Allow,
+                source: DecisionSource::Plugin,
+                guard: None,
+                rule_id: None,
+                plugin_id: Some(plugin_id),
+                gate_id: None,
+                unparseable,
+            }
         } else {
             EvaluationReport {
                 decision: Decision::Allow,
@@ -377,6 +405,7 @@ impl Engine {
         let mut deny: Option<ReasonHit> = None;
         let mut ask: Option<ReasonHit> = None;
         let mut contexts: Vec<ContextHit> = Vec::new();
+        let mut allow_rule_id: Option<String> = None;
 
         // 1. Handle unparseable shell commands fail-closed according to defaults.on_unparseable.
         let is_unparseable = parsed.is_some_and(|p| p.unparseable);
@@ -439,6 +468,7 @@ impl Engine {
                 deny: None,
                 ask: None,
                 contexts: Vec::new(),
+                allow_rule_id: None,
                 fast_allowed: true,
             };
         }
@@ -479,7 +509,11 @@ impl Engine {
                         });
                     }
                 }
-                RuleAction::Allow => {}
+                RuleAction::Allow => {
+                    if allow_rule_id.is_none() {
+                        allow_rule_id = Some(rule.id.clone());
+                    }
+                }
             }
         }
 
@@ -487,6 +521,7 @@ impl Engine {
             deny,
             ask,
             contexts,
+            allow_rule_id,
             fast_allowed: false,
         }
     }
@@ -576,6 +611,7 @@ struct StaticEval {
     deny: Option<ReasonHit>,
     ask: Option<ReasonHit>,
     contexts: Vec<ContextHit>,
+    allow_rule_id: Option<String>,
     fast_allowed: bool,
 }
 

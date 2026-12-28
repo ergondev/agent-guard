@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ergondev.org/schemas/agent-guard-decision-event-v1.schema.json",
   "title": "agent-guard.decision-event.v1",
-  "description": "Structured, secret-free hook decision and audit event emitted by agent-guard (JSONL).",
+  "description": "Structured, secret-free hook decision and audit event emitted by agent-guard (JSONL). Records the engine policy decision before flavour-specific wire formatting.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -27,16 +27,19 @@
     "event": {
       "type": "string",
       "minLength": 1,
+      "maxLength": 128,
       "description": "Normalised hook lifecycle event name (e.g. PreToolUse, PostToolUse, Stop)."
     },
     "tool": {
       "type": "string",
       "minLength": 1,
+      "maxLength": 128,
       "description": "Tool name associated with the hook call, when present."
     },
     "decision": {
       "type": "string",
-      "enum": ["allow", "deny", "ask", "context", "rewrite", "block_stop"]
+      "enum": ["allow", "deny", "ask", "context", "rewrite", "block_stop"],
+      "description": "Policy engine decision prior to flavour-specific wire formatting."
     },
     "source": {
       "type": "string",
@@ -46,8 +49,7 @@
         "unparseable",
         "builtin",
         "rule",
-        "plugin",
-        "disabled"
+        "plugin"
       ]
     },
     "guard": {
@@ -64,12 +66,13 @@
     },
     "gate_id": {
       "type": "string",
-      "minLength": 1
+      "minLength": 1,
+      "maxLength": 128
     },
     "reason": {
       "type": "string",
       "maxLength": 512,
-      "description": "Single-line, bounded decision reason or context summary (never raw tool inputs)."
+      "description": "Single-line, bounded static or rule-configured reason summary (never raw commands, tool inputs, parser detail, or plugin output)."
     },
     "unparseable": {
       "type": "boolean"

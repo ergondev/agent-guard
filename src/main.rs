@@ -479,38 +479,48 @@ fn main() {
                 process::exit(2);
             }
 
-            let output = protocol::process_stdin_with_event(
-                &raw,
-                flavour,
-                hint_only,
-                event.as_deref(),
-                |req| {
-                    let started = std::time::Instant::now();
-                    let report = engine.evaluate_with_report(req);
-                    if let Some(ref sink) = audit_sink {
-                        let duration_ms =
-                            started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                        let audit_event = DecisionEvent::from_report(
-                            &req.event,
-                            &req.tool_name,
-                            flavour,
-                            &report,
-                            duration_ms,
-                        );
-                        // Audit writes are best-effort fail-open: never break hook enforcement.
-                        let _ = audit::emit_event(sink, &audit_event);
-                    }
-                    report.decision
-                },
-            );
+            let audit_enabled = audit_sink.is_some();
+            let mut pending_audit: Option<DecisionEvent> = None;
+            let output = {
+                let mut audit_slot = std::panic::AssertUnwindSafe(&mut pending_audit);
+                protocol::process_stdin_with_event(
+                    &raw,
+                    flavour,
+                    hint_only,
+                    event.as_deref(),
+                    move |req| {
+                        let started = std::time::Instant::now();
+                        let report = engine.evaluate_with_report(req);
+                        if audit_enabled {
+                            let duration_ms =
+                                started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                            **audit_slot = Some(DecisionEvent::from_report(
+                                &req.event,
+                                &req.tool_name,
+                                flavour,
+                                &report,
+                                duration_ms,
+                            ));
+                        }
+                        report.decision
+                    },
+                )
+            };
 
+            // Emit and flush hook decision BEFORE best-effort audit logging so a write
+            // failure or SIGXFSZ (ulimit -f) on the audit file can never lose the verdict.
             if let Some(err) = output.stderr {
-                eprintln!("{err}");
+                let mut handle = io::stderr().lock();
+                let _ = writeln!(handle, "{err}");
+                let _ = handle.flush();
             }
             if let Some(out) = output.stdout {
                 let mut handle = io::stdout().lock();
                 let _ = writeln!(handle, "{out}");
                 let _ = handle.flush();
+            }
+            if let (Some(sink), Some(audit_event)) = (audit_sink.as_ref(), pending_audit.as_ref()) {
+                let _ = audit::emit_event(sink, audit_event);
             }
             process::exit(output.exit_code);
         }

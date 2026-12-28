@@ -17,7 +17,8 @@ fn unique_dir(label: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
+    let base = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join(format!(
         "agent-guard-audit-it-{label}-{}-{nanos}",
         std::process::id()
     ));
@@ -89,6 +90,14 @@ command_head = ["git"]
 command_regex = "(?i)\\bpush\\b.*--force"
 action = "deny"
 reason = "Force push blocked"
+
+[[rules]]
+id = "allow-echo"
+priority = 50
+events = ["PreToolUse"]
+tools = ["Bash"]
+command_head = ["echo"]
+action = "allow"
 "#,
     )
     .unwrap();
@@ -96,7 +105,7 @@ reason = "Force push blocked"
     let cfg_s = cfg.to_string_lossy().into_owned();
     let log_s = log_path.to_string_lossy().into_owned();
 
-    // 1. Declarative rule deny — verify raw secret token in command does NOT appear in audit log.
+    // 1. Declarative rule deny.
     let secret_marker = "SUPER_SECRET_TOKEN_99887766";
     let payload_rule = format!(
         r#"{{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{{"command":"TOKEN={secret_marker} git push --force origin main"}}}}"#
@@ -166,6 +175,23 @@ reason = "Force push blocked"
     assert_eq!(code, 0);
     assert!(stdout.contains("\"ask\""));
 
+    // 5. Explicit allow rule attribution.
+    let payload_allow_rule =
+        r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo ok"}}"#;
+    let (code, _, _) = run_hook(
+        &[
+            "--config",
+            &cfg_s,
+            "--audit-log",
+            &log_s,
+            "--flavour",
+            "decision",
+        ],
+        payload_allow_rule,
+        &[],
+    );
+    assert_eq!(code, 0);
+
     let raw_log = fs::read_to_string(&log_path).unwrap();
     assert!(
         !raw_log.contains(secret_marker),
@@ -173,7 +199,7 @@ reason = "Force push blocked"
     );
 
     let events = read_events(&log_path);
-    assert_eq!(events.len(), 4);
+    assert_eq!(events.len(), 5);
 
     assert_eq!(events[0].schema_version, DECISION_EVENT_SCHEMA_VERSION);
     assert_eq!(events[0].decision, "deny");
@@ -185,6 +211,10 @@ reason = "Force push blocked"
     assert_eq!(events[1].decision, "deny");
     assert_eq!(events[1].source, DecisionSource::Builtin);
     assert_eq!(events[1].guard.as_deref(), Some("secret_read"));
+    assert_eq!(
+        events[1].reason.as_deref(),
+        Some("built-in guard 'secret_read' triggered")
+    );
 
     assert_eq!(events[2].decision, "allow");
     assert_eq!(events[2].source, DecisionSource::FastAllow);
@@ -193,13 +223,117 @@ reason = "Force push blocked"
 
     assert_eq!(events[3].decision, "ask");
     assert_eq!(events[3].source, DecisionSource::Unparseable);
+    assert_eq!(
+        events[3].reason.as_deref(),
+        Some("unparseable shell command")
+    );
     assert!(events[3].unparseable);
+
+    assert_eq!(events[4].decision, "allow");
+    assert_eq!(events[4].source, DecisionSource::Rule);
+    assert_eq!(events[4].rule_id.as_deref(), Some("allow-echo"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_log_redacts_secrets_across_parser_builtins_and_failing_plugins() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_dir("redaction-all-sources");
+    let cfg = dir.join("agent-guard.toml");
+    let log_path = dir.join("decisions.jsonl");
+    let plugin_path = dir.join("echo-stderr-plugin.sh");
+
+    fs::write(&plugin_path, "#!/bin/sh\ncat >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&plugin_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        &cfg,
+        format!(
+            r#"
+version = 1
+
+[defaults]
+on_unparseable = "ask"
+
+[builtins.secret_read]
+enabled = true
+action = "deny"
+
+[[plugins]]
+id = "leaky-stderr-plugin"
+command = "{}"
+events = ["PreToolUse"]
+tools = ["CustomTool"]
+on_error = "ask"
+"#,
+            plugin_path.display()
+        ),
+    )
+    .unwrap();
+
+    let cfg_s = cfg.to_string_lossy().into_owned();
+    let log_s = log_path.to_string_lossy().into_owned();
+
+    let payloads = [
+        // 1. Parser unknown env option containing secret marker.
+        r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"env --token=MARK1SECRET ls"}}"#,
+        // 2. Parser unknown sudo option containing secret marker.
+        r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"sudo --password=MARK2SECRET ls"}}"#,
+        // 3. Built-in secret_read unresolved variable expansion containing secret marker.
+        r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"cat \"$UNDEF/MARK3SECRET\""}}"#,
+        // 4. Built-in dynamic command head containing secret marker.
+        r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"\"$(printf MARK4SECRET)\" x"}}"#,
+        // 5. Failing plugin echoing full stdin JSON (with secret marker) to stderr.
+        r#"{"hook_event_name":"PreToolUse","tool_name":"CustomTool","tool_input":{"secret":"MARK5SECRET"}}"#,
+    ];
+
+    for payload in payloads {
+        let (code, _, _) = run_hook(
+            &[
+                "--config",
+                &cfg_s,
+                "--audit-log",
+                &log_s,
+                "--flavour",
+                "decision",
+            ],
+            payload,
+            &[],
+        );
+        assert_eq!(code, 0);
+    }
+
+    let raw_log = fs::read_to_string(&log_path).unwrap();
+    for marker in [
+        "MARK1SECRET",
+        "MARK2SECRET",
+        "MARK3SECRET",
+        "MARK4SECRET",
+        "MARK5SECRET",
+    ] {
+        assert!(
+            !raw_log.contains(marker),
+            "secret marker {marker} leaked into audit log:\n{raw_log}"
+        );
+    }
+
+    let events = read_events(&log_path);
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[4].source, DecisionSource::Plugin);
+    assert_eq!(events[4].plugin_id.as_deref(), Some("leaky-stderr-plugin"));
+    assert_eq!(
+        events[4].reason.as_deref(),
+        Some("policy plugin 'leaky-stderr-plugin' returned ask")
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn config_audit_include_allow_false_and_env_override() {
+fn config_audit_include_allow_false_and_env_override_and_invalid_env_fail_open() {
     let dir = unique_dir("config-audit");
     let cfg = dir.join("agent-guard.toml");
     let cfg_log = dir.join("from-config.jsonl");
@@ -256,6 +390,16 @@ reason = "rm blocked"
     let env_events = read_events(&env_log);
     assert_eq!(env_events.len(), 1);
     assert_eq!(env_events[0].decision, "deny");
+
+    // Invalid relative AGENT_GUARD_AUDIT_LOG fails open without breaking enforcement.
+    let (code, stdout, _) = run_hook(
+        &["--config", &cfg_s, "--flavour", "decision"],
+        deny_payload,
+        &[("AGENT_GUARD_AUDIT_LOG", "relative/bad.jsonl")],
+    );
+    assert_eq!(code, 0);
+    let v: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(v["decision"], "deny");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -341,22 +485,32 @@ reason = "echo denied"
 }
 
 #[test]
-fn schemas_are_valid_json_draft_2020_12() {
+fn schemas_match_real_emitted_decision_event_and_plugin_contract() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    for rel in [
-        "docs/schemas/agent-guard-decision-event-v1.schema.json",
-        "docs/schemas/agent-guard-plugin-v1.schema.json",
-    ] {
-        let path = manifest_dir.join(rel);
-        let raw = fs::read_to_string(&path).expect("read schema file");
-        let parsed: Value = serde_json::from_str(&raw).expect("valid JSON schema");
-        assert_eq!(
-            parsed["$schema"],
-            "https://json-schema.org/draft/2020-12/schema"
-        );
-    }
+    let decision_schema: Value = serde_json::from_str(
+        &fs::read_to_string(
+            manifest_dir.join("docs/schemas/agent-guard-decision-event-v1.schema.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let plugin_schema: Value = serde_json::from_str(
+        &fs::read_to_string(manifest_dir.join("docs/schemas/agent-guard-plugin-v1.schema.json"))
+            .unwrap(),
+    )
+    .unwrap();
 
-    // Verify Engine::evaluate_with_report works directly for Context decisions too.
+    assert_eq!(
+        decision_schema["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    assert_eq!(
+        plugin_schema["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    assert!(plugin_schema["oneOf"].is_array());
+
+    // Verify a real Engine::evaluate_with_report -> DecisionEvent satisfies decision schema keys/enums.
     let engine = Engine::from_toml(
         r#"
 [[rules]]
@@ -378,7 +532,34 @@ reason = "advisory note"
         raw: serde_json::json!({}),
     };
     let report = engine.evaluate_with_report(&req);
-    assert_eq!(report.decision_label(), "context");
-    assert_eq!(report.source, DecisionSource::Rule);
-    assert_eq!(report.rule_id.as_deref(), Some("ctx-rule"));
+    let event = DecisionEvent::from_report(
+        &req.event,
+        &req.tool_name,
+        agent_guard::protocol::Flavour::Claude,
+        &report,
+        0,
+    );
+    let event_json = serde_json::to_value(&event).unwrap();
+    let obj = event_json.as_object().unwrap();
+
+    let required = decision_schema["required"].as_array().unwrap();
+    for req_key in required {
+        let k = req_key.as_str().unwrap();
+        assert!(obj.contains_key(k), "missing required key {k}");
+    }
+    let allowed_props = decision_schema["properties"].as_object().unwrap();
+    for k in obj.keys() {
+        assert!(
+            allowed_props.contains_key(k),
+            "unexpected key {k} not in schema"
+        );
+    }
+    let allowed_sources: Vec<&str> = decision_schema["properties"]["source"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(allowed_sources.contains(&obj["source"].as_str().unwrap()));
+    assert!(!allowed_sources.contains(&"disabled"));
 }

@@ -148,7 +148,7 @@ path = "~/.local/state/agent-guard/decisions.jsonl"
 include_allow = false # omit allow decisions; default is true
 ```
 
-Audit events record decision metadata (`schema_version`, `timestamp_ms`, `event`, `tool`, `decision`, `source`, `guard`, `rule_id`, `plugin_id`, `gate_id`, `reason`, `unparseable`, `flavour`, `duration_ms`) and never include raw shell commands or tool inputs. Repo-local `.agent-guard.toml` files cannot define `[audit]`. Symlink targets and non-regular files are rejected, and audit write failures fail open so logging issues never disrupt hook enforcement.
+Audit events record decision metadata (`schema_version`, `timestamp_ms`, `event`, `tool`, `decision`, `source`, `guard`, `rule_id`, `plugin_id`, `gate_id`, `reason`, `unparseable`, `flavour`, `duration_ms`) — capturing the engine policy decision prior to flavour-specific wire formatting — and never include raw shell commands, tool inputs, parser details, built-in path details, or plugin stdout/stderr text. Repo-local `.agent-guard.toml` files cannot define `[audit]`. Symlink targets, symlinked ancestor directories, hard links, and non-regular files are rejected; newly created directories and log files use `0700`/`0600` permissions on Unix; and audit write failures (as well as invalid `$AGENT_GUARD_AUDIT_LOG` values) fail open after flushing the hook decision so logging issues never disrupt hook enforcement.
 
 JSON Schema Draft 2020-12 definitions live in [`docs/schemas/agent-guard-decision-event-v1.schema.json`](docs/schemas/agent-guard-decision-event-v1.schema.json) and [`docs/schemas/agent-guard-plugin-v1.schema.json`](docs/schemas/agent-guard-plugin-v1.schema.json).
 
