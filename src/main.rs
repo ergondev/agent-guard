@@ -177,6 +177,17 @@ fn parse_test_args(args: &[OsString]) -> Result<Command, String> {
     })
 }
 
+fn validate_event_arg(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--event must not be empty".into());
+    }
+    match HookEvent::parse(trimmed) {
+        HookEvent::Unknown(_) => Err(format!("unknown event: {trimmed}")),
+        _ => Ok(trimmed.to_string()),
+    }
+}
+
 fn parse_args(args: &[OsString]) -> Result<Command, String> {
     match args.first().and_then(|s| s.to_str()) {
         Some("check") => return parse_check_args(&args[1..]),
@@ -224,7 +235,7 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
                     .get(i)
                     .and_then(|s| s.to_str())
                     .ok_or("--event requires a valid UTF-8 value")?;
-                event = Some(val.to_string());
+                event = Some(validate_event_arg(val)?);
             }
             "--flavour" | "--flavor" => {
                 i += 1;
@@ -251,7 +262,7 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
             }
             other if other.starts_with("--event=") => {
                 let (_, val) = other.split_once('=').unwrap();
-                event = Some(val.to_string());
+                event = Some(validate_event_arg(val)?);
             }
             other if other.starts_with("--flavour=") || other.starts_with("--flavor=") => {
                 let (_, val) = other.split_once('=').unwrap();
@@ -402,7 +413,13 @@ fn main() {
             load_opts,
         } => {
             if protocol::is_disabled() {
-                process::exit(0);
+                let output = protocol::allow_output_for_flavour(flavour);
+                if let Some(out) = output.stdout {
+                    let mut handle = io::stdout().lock();
+                    let _ = writeln!(handle, "{out}");
+                    let _ = handle.flush();
+                }
+                process::exit(output.exit_code);
             }
 
             let engine = match Engine::from_options(&load_opts) {
@@ -413,23 +430,29 @@ fn main() {
                 }
             };
 
-            let is_stop_mode = matches!(flavour, Flavour::FoundryV1 | Flavour::AgyStop)
-                || event
-                    .as_deref()
-                    .is_some_and(|e| HookEvent::parse(e) == HookEvent::Stop);
-            let max_bytes = if is_stop_mode {
-                MAX_STOP_STDIN_BYTES
-            } else {
-                MAX_STDIN_BYTES
-            };
-
-            let raw = match read_capped_stdin(max_bytes) {
+            let raw = match read_capped_stdin(MAX_STOP_STDIN_BYTES) {
                 Ok(s) => s,
                 Err(msg) => {
                     eprintln!("agent-guard: {msg}");
                     process::exit(2);
                 }
             };
+
+            let effective_event = protocol::peek_effective_event(&raw, hint_only, event.as_deref());
+            let is_stop_event = effective_event.as_ref() == Some(&HookEvent::Stop);
+
+            if !is_stop_event && raw.len() > MAX_STDIN_BYTES {
+                eprintln!("agent-guard: stdin exceeds maximum size of {MAX_STDIN_BYTES} bytes");
+                process::exit(2);
+            }
+
+            if matches!(flavour, Flavour::FoundryV1 | Flavour::AgyStop)
+                && let Some(ref ev) = effective_event
+                && *ev != HookEvent::Stop
+            {
+                eprintln!("agent-guard: flavour '{flavour}' is only valid for Stop events");
+                process::exit(2);
+            }
 
             let output = protocol::process_stdin_with_event(
                 &raw,

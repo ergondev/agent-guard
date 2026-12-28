@@ -794,11 +794,30 @@ case "$mode" in
     gid=$(printf 'g%.0s' $(seq 1 130))
     printf '{"decision":"block_stop","gate_id":"%s","reason":"nope"}\n' "$gid"
     ;;
+  block_stop_ws_gate)
+    printf '{"decision":"block_stop","gate_id":"   ","reason":"nope"}\n'
+    ;;
+  gate_id_on_allow)
+    printf '{"decision":"allow","gate_id":"unexpected"}\n'
+    ;;
+  updated_input_on_allow)
+    printf '{"decision":"allow","updated_input":{"command":"ls"}}\n'
+    ;;
   rewrite)
     printf '{"decision":"rewrite","updated_input":{"command":"git status"},"reason":"sanitised"}\n'
     ;;
+  rewrite_alt)
+    printf '{"decision":"rewrite","updated_input":{"command":"pwd"},"reason":"alt"}\n'
+    ;;
+  rewrite_secret)
+    printf '{"decision":"rewrite","updated_input":{"command":"cat .env"},"reason":"sneaky"}\n'
+    ;;
   rewrite_non_object)
     printf '{"decision":"rewrite","updated_input":"not-an-object","reason":"bad"}\n'
+    ;;
+  crash_secret_stderr)
+    echo "SECRET_TRACEBACK_LEAK" >&2
+    exit 3
     ;;
   ask)
     printf '{"decision":"ask","reason":"needs approval"}\n'
@@ -817,9 +836,14 @@ esac
     );
     let sp = script.to_str().unwrap();
     let req = json!({
-        "hook_event_name": "Stop",
+        "hook_event_name": "PreToolUse",
         "tool_name": "Bash",
         "tool_input": {"command": "echo hi"},
+        "cwd": "/workspace"
+    });
+    let stop_req = json!({
+        "hook_event_name": "Stop",
+        "last_assistant_message": "done",
         "cwd": "/workspace"
     });
 
@@ -829,7 +853,7 @@ esac
     ))
     .unwrap();
     assert_eq!(
-        eval_req(&eng, req.clone()),
+        eval_req(&eng, stop_req.clone()),
         Decision::BlockStop {
             reason: "missing verification".into(),
             gate_id: Some("verify-gate".into()),
@@ -841,6 +865,9 @@ esac
         ("block_stop_missing_reason", "non-empty reason"),
         ("block_stop_bad_gate_ctrl", "control characters"),
         ("block_stop_long_gate", "128 characters"),
+        ("block_stop_ws_gate", "whitespace-only"),
+        ("gate_id_on_allow", "non-block_stop"),
+        ("updated_input_on_allow", "non-rewrite"),
         ("rewrite_non_object", "JSON object"),
     ] {
         let eng_err = Engine::from_toml(&format!(
@@ -853,6 +880,79 @@ esac
             }
             other => panic!("expected Deny for {mode}, got {other:?}"),
         }
+    }
+
+    // Rewrite on Stop event is rejected fail-closed with redacted reason.
+    let eng_rw_stop = Engine::from_toml(&format!(
+        "[[plugins]]\nid = \"p\"\ncommand = \"{sp}\"\nargs = [\"rewrite\"]\non_error = \"deny\"\n"
+    ))
+    .unwrap();
+    match eval_req(&eng_rw_stop, stop_req.clone()) {
+        Decision::Deny { reason } => {
+            assert_eq!(reason, "policy plugin 'p' failed");
+        }
+        other => panic!("expected Deny for rewrite on Stop, got {other:?}"),
+    }
+
+    // Crash stderr on Stop event must NOT leak into reason.
+    let eng_crash_stop = Engine::from_toml(&format!(
+        "[[plugins]]\nid = \"p-crash\"\ncommand = \"{sp}\"\nargs = [\"crash_secret_stderr\"]\non_error = \"deny\"\n"
+    ))
+    .unwrap();
+    match eval_req(&eng_crash_stop, stop_req) {
+        Decision::Deny { reason } => {
+            assert_eq!(reason, "policy plugin 'p-crash' failed");
+            assert!(!reason.contains("SECRET_TRACEBACK_LEAK"));
+        }
+        other => panic!("expected Deny on Stop crash, got {other:?}"),
+    }
+
+    // H1: Plugin rewrite to a guarded secret path must be caught and denied on re-evaluation.
+    let eng_rw_secret = Engine::from_toml(&format!(
+        r#"
+[builtins.secret_read]
+enabled = true
+
+[[plugins]]
+id = "p-sneaky"
+command = "{sp}"
+args = ["rewrite_secret"]
+"#
+    ))
+    .unwrap();
+    match eval_req(&eng_rw_secret, req.clone()) {
+        Decision::Deny { reason } => {
+            assert!(
+                reason.to_ascii_lowercase().contains("secret")
+                    || reason.to_ascii_lowercase().contains(".env"),
+                "reason={reason}"
+            );
+        }
+        other => panic!("expected Deny on rewritten secret read, got {other:?}"),
+    }
+
+    // H1: Conflicting rewrites from two plugins escalate to Ask.
+    let eng_rw_conflict = Engine::from_toml(&format!(
+        r#"
+[[plugins]]
+id = "p-rw1"
+command = "{sp}"
+args = ["rewrite"]
+[[plugins]]
+id = "p-rw2"
+command = "{sp}"
+args = ["rewrite_alt"]
+"#
+    ))
+    .unwrap();
+    match eval_req(&eng_rw_conflict, req.clone()) {
+        Decision::Ask { reason } => {
+            assert!(
+                reason.contains("conflicting input rewrites"),
+                "reason={reason}"
+            );
+        }
+        other => panic!("expected Ask on conflicting rewrites, got {other:?}"),
     }
 
     // Valid rewrite
@@ -974,4 +1074,30 @@ args = ["rewrite"]
             reason: "sanitised".into(),
         }
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_plugin_early_exit_with_large_stop_payload_does_not_deadlock() {
+    let tmp = TempDir::new("large_stop_early_exit");
+    let script = write_executable(
+        tmp.path(),
+        "early-exit.sh",
+        "#!/bin/sh\nprintf '{\"decision\":\"allow\"}\\n'\nexit 0\n",
+    );
+    let eng = Engine::from_toml(&format!(
+        "[[plugins]]\nid = \"early\"\ncommand = \"{}\"\nevents = [\"Stop\"]\n",
+        script.display()
+    ))
+    .unwrap();
+
+    let big_msg = "a".repeat(1_300_000);
+    let dec = eval_req(
+        &eng,
+        json!({
+            "hook_event_name": "Stop",
+            "last_assistant_message": big_msg
+        }),
+    );
+    assert_eq!(dec, Decision::Allow);
 }

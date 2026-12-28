@@ -528,4 +528,54 @@ fn test_cli_event_flag_stop_flavours_and_2mib_stdin_limit() {
     );
     assert_eq!(code, 2);
     assert!(err.contains("exceeds maximum size"), "stderr={err}");
+
+    // 5. Shipped claude flavour without --event accepts 1.3 MiB Stop payload.
+    let pad_1_3m = "x".repeat(1_300_000);
+    let claude_stop =
+        format!(r#"{{"hook_event_name":"Stop","last_assistant_message":"{pad_1_3m}"}}"#);
+    let (code, out, err) = run_with_stdin(&["--flavour", "claude"], &claude_stop, &[]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(out.is_empty(), "expected empty stdout on allow, got: {out}");
+
+    // 6. > 1 MiB PreToolUse payload is rejected even when --event Stop or --flavour foundry-v1 is passed.
+    let big_tool = format!(
+        r#"{{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{{"command":"echo {padding}"}}}}"#
+    );
+    let (code, _, err) = run_with_stdin(
+        &["--flavour", "foundry-v1", "--event", "Stop"],
+        &big_tool,
+        &[],
+    );
+    assert_eq!(code, 2);
+    assert!(err.contains("exceeds maximum size"), "stderr={err}");
+
+    // 7. Unknown --event exits 2.
+    let (code, _, err) = run_with_stdin(&["--event", "Stpo"], "{}", &[]);
+    assert_eq!(code, 2);
+    assert!(err.contains("unknown event"), "stderr={err}");
+
+    // 8. Stop-only flavours on non-Stop event fail closed (exit 2).
+    for fl in ["foundry-v1", "agy-stop"] {
+        let (code, _, err) = run_with_stdin(
+            &["--flavour", fl],
+            r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}"#,
+            &[],
+        );
+        assert_eq!(code, 2, "flavour={fl}");
+        assert!(
+            err.contains("only valid for Stop events"),
+            "flavour={fl} stderr={err}"
+        );
+    }
+
+    // 9. AGENT_GUARD_DISABLE=1 with foundry-v1 emits canonical allow JSON.
+    let (code, out, err) = run_with_stdin(
+        &["--flavour", "foundry-v1", "--event", "Stop"],
+        r#"{"last_assistant_message":"ok"}"#,
+        &[("AGENT_GUARD_DISABLE", "1")],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).expect("valid JSON");
+    assert_eq!(v["schemaVersion"], "agent-foundry.stop-hook.v1");
+    assert_eq!(v["decision"], "allow");
 }

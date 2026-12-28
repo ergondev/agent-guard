@@ -10,7 +10,7 @@ use crate::guards::{self, GuardHit};
 use crate::parse::{self, ParseResult, ParsedCommand};
 use crate::path;
 use crate::plugin::{self, PluginDecision};
-use crate::protocol::{self, Decision, HookRequest};
+use crate::protocol::{self, Decision, HookEvent, HookRequest};
 use crate::rx::Re;
 use crate::shlex;
 use serde_json::Value;
@@ -76,91 +76,23 @@ impl Engine {
             .as_deref()
             .map(|cmd| parse::parse_shell_command(cmd, Some(&request.cwd), None));
 
-        // 1. Handle unparseable shell commands fail-closed according to defaults.on_unparseable.
-        let is_unparseable = parsed.as_ref().is_some_and(|p| p.unparseable);
-        if let Some(res) = parsed.as_ref()
-            && res.unparseable
-        {
-            let detail = res
-                .unparseable_reason
-                .as_deref()
-                .unwrap_or("shell command could not be parsed safely");
-            let msg = format!("unparseable shell command: {detail}");
-            match self.config.defaults.on_unparseable {
-                UnparseableAction::Deny => record_deny(&mut deny_reason, msg),
-                UnparseableAction::Ask => record_ask(&mut ask_reason, msg),
-                UnparseableAction::Allow => {}
-            }
-        }
-
-        // 2. Always evaluate built-in guards before any fast-allow bypass.
-        let mut builtin_hit = false;
-        let hits: [Option<GuardHit>; 3] = [
-            guards::check_secret_read(&self.config.builtins.secret_read, request, parsed.as_ref()),
-            guards::check_protected_paths(
-                &self.config.builtins.protected_paths,
-                request,
-                parsed.as_ref(),
-            ),
-            guards::check_git_commit_trailers(
-                &self.config.builtins.git_commit_trailers,
-                request,
-                parsed.as_ref(),
-            ),
-        ];
-        for hit in hits.into_iter().flatten() {
-            builtin_hit = true;
-            match hit.action {
-                GuardAction::Deny => record_deny(&mut deny_reason, hit.reason),
-                GuardAction::Ask => record_ask(&mut ask_reason, hit.reason),
-            }
-        }
-
-        // 3. Fast-allow bypass (ONLY when no built-in guard triggered, shell parse succeeded,
-        // and no enabled external policy plugin matches this request).
         let has_matching_plugin = self.config.plugins.iter().any(|p| p.matches(request));
-        if !builtin_hit
-            && !is_unparseable
-            && !has_matching_plugin
-            && self.matches_fast_allow(request, parsed.as_ref())
-        {
+        let (static_deny, static_ask, static_contexts, fast_allowed) = self.evaluate_static_checks(
+            request,
+            raw_command.as_deref(),
+            parsed.as_ref(),
+            !has_matching_plugin,
+        );
+        if fast_allowed {
             return Decision::Allow;
         }
-
-        // 4. Evaluate declarative rules (pre-sorted by priority descending).
-        let paths = guards::extract_all_paths(request, parsed.as_ref());
-        let contents = extract_contents(request, parsed.as_ref());
-
-        for rule in &self.config.rules {
-            if !rule.enabled {
-                continue;
-            }
-            if !rule_matches(
-                rule,
-                request,
-                raw_command.as_deref(),
-                parsed.as_ref(),
-                &paths,
-                &contents,
-            ) {
-                continue;
-            }
-            let reason = if rule.reason.is_empty() {
-                format!("matched rule '{}'", rule.id)
-            } else {
-                rule.reason.clone()
-            };
-            match rule.action {
-                RuleAction::Deny => record_deny(&mut deny_reason, reason),
-                RuleAction::Ask => record_ask(&mut ask_reason, reason),
-                RuleAction::Context => {
-                    if !rule.reason.is_empty() {
-                        contexts.push(rule.reason.clone());
-                    }
-                }
-                RuleAction::Allow => {}
-            }
+        if let Some(reason) = static_deny {
+            record_deny(&mut deny_reason, reason);
         }
+        if let Some(reason) = static_ask {
+            record_ask(&mut ask_reason, reason);
+        }
+        contexts.extend(static_contexts);
 
         // Short-circuit before spawning external plugins if a built-in guard or declarative rule
         // already denied this call: no plugin can override a deny, and skipping plugins ensures
@@ -169,7 +101,8 @@ impl Engine {
             return Decision::Deny { reason };
         }
 
-        // 5. Evaluate matching external subprocess policy plugins within a shared wall-clock budget.
+        // Evaluate matching external subprocess policy plugins within a shared wall-clock budget.
+        let is_stop = request.event == HookEvent::Stop;
         if has_matching_plugin {
             let plugin_budget_deadline = std::time::Instant::now()
                 + std::time::Duration::from_millis(plugin::MAX_TOTAL_PLUGIN_BUDGET_MS);
@@ -179,11 +112,26 @@ impl Engine {
                         if !plugin.matches(request) {
                             continue;
                         }
-                        match plugin::evaluate_plugin_with_deadline(
+                        let mut pdec = plugin::evaluate_plugin_with_deadline_opts(
                             plugin,
                             &payload,
                             plugin_budget_deadline,
-                        ) {
+                            is_stop,
+                        );
+                        if matches!(pdec, PluginDecision::Rewrite { .. })
+                            && request.event != HookEvent::PreToolUse
+                        {
+                            let detail = if is_stop {
+                                format!("policy plugin '{}' failed", plugin.id)
+                            } else {
+                                format!(
+                                    "plugin '{}' returned rewrite on non-PreToolUse event",
+                                    plugin.id
+                                )
+                            };
+                            pdec = plugin::plugin_error_decision(plugin, detail);
+                        }
+                        match pdec {
                             PluginDecision::Deny { reason, context } => {
                                 record_deny(&mut deny_reason, reason);
                                 if let Some(ctx) = context {
@@ -214,8 +162,17 @@ impl Engine {
                                 reason,
                                 context,
                             } => {
-                                if rewrite.is_none() {
-                                    rewrite = Some((updated_input, reason));
+                                match &rewrite {
+                                    Some((prev_input, _)) if prev_input != &updated_input => {
+                                        record_ask(
+                                            &mut ask_reason,
+                                            "conflicting input rewrites returned by multiple policy plugins".into(),
+                                        );
+                                    }
+                                    None => {
+                                        rewrite = Some((updated_input, reason));
+                                    }
+                                    _ => {}
                                 }
                                 if let Some(ctx) = context {
                                     contexts.push(ctx);
@@ -238,7 +195,7 @@ impl Engine {
             }
         }
 
-        // 6. Deterministic precedence: deny > block_stop > ask > rewrite > context > allow.
+        // Deterministic precedence: deny > block_stop > ask > rewrite > context > allow.
         if let Some(reason) = deny_reason {
             Decision::Deny { reason }
         } else if let Some((reason, gate_id)) = block_stop {
@@ -246,9 +203,35 @@ impl Engine {
         } else if let Some(reason) = ask_reason {
             Decision::Ask { reason }
         } else if let Some((updated_input, reason)) = rewrite {
-            Decision::Rewrite {
-                updated_input,
-                reason,
+            // Re-evaluate the rewritten input against all built-in guards and declarative rules
+            // (including unparseable shell checks) so a plugin rewrite can never bypass policy.
+            let rewritten_req = HookRequest {
+                event: request.event.clone(),
+                raw_event: request.raw_event.clone(),
+                tool_name: request.tool_name.clone(),
+                tool_input: updated_input.clone(),
+                cwd: request.cwd.clone(),
+                raw: request.raw.clone(),
+            };
+            let rewritten_cmd = protocol::command_of(&rewritten_req.tool_input);
+            let rewritten_parsed = rewritten_cmd
+                .as_deref()
+                .map(|cmd| parse::parse_shell_command(cmd, Some(&rewritten_req.cwd), None));
+            let (rw_deny, rw_ask, _, _) = self.evaluate_static_checks(
+                &rewritten_req,
+                rewritten_cmd.as_deref(),
+                rewritten_parsed.as_ref(),
+                false,
+            );
+            if let Some(deny) = rw_deny {
+                Decision::Deny { reason: deny }
+            } else if let Some(ask) = rw_ask {
+                Decision::Ask { reason: ask }
+            } else {
+                Decision::Rewrite {
+                    updated_input,
+                    reason,
+                }
             }
         } else if !contexts.is_empty() {
             Decision::Context {
@@ -257,6 +240,94 @@ impl Engine {
         } else {
             Decision::Allow
         }
+    }
+
+    fn evaluate_static_checks(
+        &self,
+        request: &HookRequest,
+        raw_command: Option<&str>,
+        parsed: Option<&ParseResult>,
+        allow_fast_bypass: bool,
+    ) -> (Option<String>, Option<String>, Vec<String>, bool) {
+        let mut deny_reason: Option<String> = None;
+        let mut ask_reason: Option<String> = None;
+        let mut contexts: Vec<String> = Vec::new();
+
+        // 1. Handle unparseable shell commands fail-closed according to defaults.on_unparseable.
+        let is_unparseable = parsed.is_some_and(|p| p.unparseable);
+        if let Some(res) = parsed
+            && res.unparseable
+        {
+            let detail = res
+                .unparseable_reason
+                .as_deref()
+                .unwrap_or("shell command could not be parsed safely");
+            let msg = format!("unparseable shell command: {detail}");
+            match self.config.defaults.on_unparseable {
+                UnparseableAction::Deny => record_deny(&mut deny_reason, msg),
+                UnparseableAction::Ask => record_ask(&mut ask_reason, msg),
+                UnparseableAction::Allow => {}
+            }
+        }
+
+        // 2. Always evaluate built-in guards before any fast-allow bypass.
+        let mut builtin_hit = false;
+        let hits: [Option<GuardHit>; 3] = [
+            guards::check_secret_read(&self.config.builtins.secret_read, request, parsed),
+            guards::check_protected_paths(&self.config.builtins.protected_paths, request, parsed),
+            guards::check_git_commit_trailers(
+                &self.config.builtins.git_commit_trailers,
+                request,
+                parsed,
+            ),
+        ];
+        for hit in hits.into_iter().flatten() {
+            builtin_hit = true;
+            match hit.action {
+                GuardAction::Deny => record_deny(&mut deny_reason, hit.reason),
+                GuardAction::Ask => record_ask(&mut ask_reason, hit.reason),
+            }
+        }
+
+        // 3. Fast-allow bypass (ONLY when allowed, no built-in guard triggered, shell parse
+        // succeeded, and no enabled external policy plugin matches this request).
+        if allow_fast_bypass
+            && !builtin_hit
+            && !is_unparseable
+            && self.matches_fast_allow(request, parsed)
+        {
+            return (None, None, Vec::new(), true);
+        }
+
+        // 4. Evaluate declarative rules (pre-sorted by priority descending).
+        let paths = guards::extract_all_paths(request, parsed);
+        let contents = extract_contents(request, parsed);
+
+        for rule in &self.config.rules {
+            if !rule.enabled {
+                continue;
+            }
+            if !rule_matches(rule, request, raw_command, parsed, &paths, &contents) {
+                continue;
+            }
+            let reason = if rule.reason.is_empty() {
+                format!("matched rule '{}'", rule.id)
+            } else {
+                rule.reason.clone()
+            };
+            match rule.action {
+                RuleAction::Deny => record_deny(&mut deny_reason, reason),
+                RuleAction::Ask => record_ask(&mut ask_reason, reason),
+                RuleAction::Context => {
+                    if !rule.reason.is_empty() {
+                        contexts.push(rule.reason.clone());
+                    }
+                }
+                RuleAction::Allow => {}
+            }
+        }
+
+        (deny_reason, ask_reason, contexts, false)
     }
 
     fn matches_fast_allow(&self, request: &HookRequest, parsed: Option<&ParseResult>) -> bool {
