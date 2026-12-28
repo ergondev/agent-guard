@@ -9,6 +9,7 @@ pub mod engine;
 pub mod guards;
 pub mod hookgen;
 pub mod install;
+pub mod mcp;
 pub mod parse;
 pub mod path;
 pub mod plugin;

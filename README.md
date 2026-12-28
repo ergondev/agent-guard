@@ -152,6 +152,22 @@ Audit events record decision metadata (`schema_version`, `timestamp_ms`, `event`
 
 JSON Schema Draft 2020-12 definitions live in [`docs/schemas/agent-guard-decision-event-v1.schema.json`](docs/schemas/agent-guard-decision-event-v1.schema.json) and [`docs/schemas/agent-guard-plugin-v1.schema.json`](docs/schemas/agent-guard-plugin-v1.schema.json).
 
+### Stdio MCP Server (`agent-guard mcp`)
+
+Expose read-only policy introspection and dry-run evaluation to coding agents and orchestrators over newline-delimited JSON-RPC 2.0 stdio:
+
+```sh
+agent-guard mcp --config ~/.config/agent-guard/agent-guard.toml
+```
+
+Exposed MCP tools:
+- `guard_check_policy`: validate the active layered policy configuration and report layer summaries, defaults, built-in guards, and rule/plugin counts.
+- `guard_evaluate`: dry-run a tool call (`event`, `tool`, `input`, optional `cwd`, optional `skip_plugins`) against the policy engine without writing to the audit log. External subprocess plugins are disabled by default unless the server is launched with `--allow-plugins`.
+- `guard_explain`: inspect active rules (or a specific `rule_id`), built-in guards, and registered policy plugins.
+- `guard_providers`: list supported providers from `manifest.json` (plus any startup `--manifest` / `--manifest-overlay` / `$AGENT_GUARD_MANIFEST_OVERLAYS`).
+
+All policy and manifest paths are fixed at server startup; MCP tool calls never accept arbitrary filesystem paths to load.
+
 ### Built-in Guards (`[builtins]`)
 
 1. **`[builtins.secret_read]`** (off until configured; default patterns include `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`, `.aws/credentials`, `.netrc`): Blocks reading or referencing sensitive files via file tools or shell commands.

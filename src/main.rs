@@ -2,6 +2,7 @@
 
 use agent_guard::audit::{self, DecisionEvent};
 use agent_guard::engine::Engine;
+use agent_guard::mcp::{self, McpServerOptions};
 use agent_guard::policy_pack::{self, LoadOptions};
 use agent_guard::protocol::{self, Flavour, HookEvent, MAX_STDIN_BYTES, MAX_STOP_STDIN_BYTES};
 use agent_guard::test_runner;
@@ -23,6 +24,7 @@ USAGE:
     agent-guard test --fixtures <PATH> [OPTIONS]
     agent-guard hookgen <SUBCOMMAND> [OPTIONS]
     agent-guard install [OPTIONS]
+    agent-guard mcp [OPTIONS]
     agent-guard session-end [OPTIONS]
 
 SUBCOMMANDS:
@@ -30,6 +32,7 @@ SUBCOMMANDS:
     test                  Replay a JSON fixture suite against a policy configuration
     hookgen               Generate and check provider hook configurations
     install               Install or verify provider hook configurations
+    mcp                   Run stdio MCP server for policy introspection and dry-run evaluation
     session-end           Handle session-end lifecycle cleanup
 
 OPTIONS:
@@ -71,6 +74,9 @@ enum Command {
     },
     Install {
         rest: Vec<String>,
+    },
+    Mcp {
+        opts: McpServerOptions,
     },
     SessionEnd {
         rest: Vec<String>,
@@ -181,6 +187,71 @@ fn parse_test_args(args: &[OsString]) -> Result<Command, String> {
     })
 }
 
+fn parse_mcp_args(args: &[OsString]) -> Result<Command, String> {
+    let mut opts = McpServerOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        let Some(arg) = args[i].to_str() else {
+            return Err("invalid non-UTF-8 command-line argument".into());
+        };
+        match arg {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--config" => {
+                i += 1;
+                let val = args.get(i).ok_or("--config requires a path")?;
+                opts.load_opts.config_path = Some(PathBuf::from(val));
+            }
+            other if other.starts_with("--config=") => {
+                let (_, val) = other.split_once('=').unwrap();
+                opts.load_opts.config_path = Some(PathBuf::from(val));
+            }
+            "--policy-dir" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or("--policy-dir requires a directory path")?;
+                opts.load_opts.policy_dirs.push(PathBuf::from(val));
+            }
+            other if other.starts_with("--policy-dir=") => {
+                let (_, val) = other.split_once('=').unwrap();
+                opts.load_opts.policy_dirs.push(PathBuf::from(val));
+            }
+            "--allow-repo-config" => {
+                opts.load_opts.allow_repo_config = true;
+            }
+            "--manifest" => {
+                i += 1;
+                let val = args.get(i).ok_or("--manifest requires a path")?;
+                opts.manifest_path = Some(PathBuf::from(val));
+            }
+            other if other.starts_with("--manifest=") => {
+                let (_, val) = other.split_once('=').unwrap();
+                opts.manifest_path = Some(PathBuf::from(val));
+            }
+            "--manifest-overlay" => {
+                i += 1;
+                let val = args.get(i).ok_or("--manifest-overlay requires a path")?;
+                opts.manifest_overlays.push(PathBuf::from(val));
+            }
+            other if other.starts_with("--manifest-overlay=") => {
+                let (_, val) = other.split_once('=').unwrap();
+                opts.manifest_overlays.push(PathBuf::from(val));
+            }
+            "--allow-plugins" => {
+                opts.allow_plugins = true;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option for mcp: {other}"));
+            }
+            other => {
+                return Err(format!("unexpected positional argument for mcp: {other}"));
+            }
+        }
+        i += 1;
+    }
+    Ok(Command::Mcp { opts })
+}
+
 fn validate_event_arg(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -210,6 +281,7 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
                 .collect();
             return Ok(Command::Install { rest });
         }
+        Some("mcp") => return parse_mcp_args(&args[1..]),
         Some("session-end") => {
             let rest = args[1..]
                 .iter()
@@ -413,6 +485,13 @@ fn main() {
         }
         Command::Install { rest } => {
             process::exit(agent_guard::install::run_cli(&rest));
+        }
+        Command::Mcp { opts } => {
+            if let Err(err) = mcp::serve_stdio(&opts) {
+                eprintln!("agent-guard: mcp server error: {err}");
+                process::exit(1);
+            }
+            process::exit(0);
         }
         Command::SessionEnd { rest } => {
             if protocol::is_disabled() {
