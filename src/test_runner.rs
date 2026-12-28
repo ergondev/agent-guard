@@ -71,7 +71,7 @@ fn decision_kind_and_text(decision: &Decision) -> (&'static str, Option<&str>) {
         Decision::Ask { reason } => ("ask", Some(reason.as_str())),
         Decision::Context { context } => ("context", Some(context.as_str())),
         Decision::Rewrite { reason, .. } => ("rewrite", Some(reason.as_str())),
-        Decision::BlockStop { reason } => ("block_stop", Some(reason.as_str())),
+        Decision::BlockStop { reason, .. } => ("block_stop", Some(reason.as_str())),
     }
 }
 

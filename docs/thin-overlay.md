@@ -83,9 +83,17 @@ on_error = "ask"
       "redirections": []
     }
   ],
-  "unparseable": false
+  "unparseable": false,
+  "raw": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_input": { "command": "git push --force" },
+    "cwd": "/workspace/project"
+  }
 }
 ```
+
+The `raw` field carries the full hook payload so plugins can inspect lifecycle fields on `Stop`, `PostToolUse`, `PostToolUseFailure`, `SessionStart`, and `PreInvocation` events (such as `last_assistant_message`, `assistantOutput`, `transcript_path`, `tool_response`, `error`, `source`, or `conversationId`).
 
 **Stdout response:**
 
@@ -97,7 +105,23 @@ on_error = "ask"
 }
 ```
 
-Valid `decision` values are `"allow"`, `"deny"`, `"ask"`, and `"context"`.
+Valid `decision` values are `"allow"`, `"deny"`, `"ask"`, `"context"`, `"block_stop"`, and `"rewrite"`:
+
+- `"block_stop"` requires a non-empty `reason` and accepts an optional non-blank `gate_id` (max 128 characters, no control characters). Passing `gate_id` on any other decision is rejected.
+- `"rewrite"` is only valid on `PreToolUse`, requires `updated_input` to be a JSON object, and accepts an optional `reason`. Passing `updated_input` on any other decision is rejected.
+- Rewritten inputs are re-evaluated against all built-in guards and declarative `[[rules]]` (including unparseable shell checks); a `deny` or `ask` from re-evaluation overrides the rewrite.
+- If multiple plugins return conflicting `rewrite` payloads (different `updated_input`), `agent-guard` escalates to `ask`.
+- Under the `claude` flavour, `rewrite` emits `permissionDecision: "allow"` with `updatedInput` only after passing full guard and rule re-evaluation.
+- Invalid combinations fail closed via the plugin's `on_error` policy. On `Stop` events, plugin error reasons are redacted so untrusted stderr cannot leak into Stop-hook output.
+- Evaluation precedence is strictly `deny > block_stop > ask > rewrite > context > allow`.
+
+### Stop Hooks and `--event`
+
+- Provider aliases `"AfterAgent"`, `"after_agent_response"`, and `"turn.end"` normalise to `Stop`. `"PreInvocation"` is supported as a first-class event in `events = ["PreInvocation"]`.
+- Pass `--event <EVENT>` (or `--event=<EVENT>`) to set a default event name when a harness omits or leaves blank `hook_event_name`, `hookEventName`, and `event` in stdin JSON. Unknown or empty `--event` values exit with code 2. Existing non-blank event fields are never overridden.
+- Stop hooks accept up to 2 MiB on stdin (`MAX_STOP_STDIN_BYTES`); non-Stop hooks remain capped at 1 MiB (`MAX_STDIN_BYTES`) regardless of CLI flags.
+- Output flavours `--flavour foundry-v1` (alias `stop-hook-v1`) emit `agent-foundry.stop-hook.v1` JSON (with `reason` capped at 8192 Unicode characters, and canonical allow JSON on empty, malformed, panic, or disabled paths), and `--flavour agy-stop` emits empty stdout on allow or `{"decision":"continue","reason":"..."}` on block. Both Stop-only flavours fail closed (exit 2) if invoked on a non-Stop event.
+- On `Stop` events, `deny`, `ask`, and `block_stop` always emit blocking Stop output across every flavour.
 
 ### Execution and Cleanup Guarantees
 

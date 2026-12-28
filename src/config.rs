@@ -137,6 +137,7 @@ pub enum RuleEvent {
     PostToolUse,
     PostToolUseFailure,
     SessionStart,
+    PreInvocation,
     Stop,
 }
 
@@ -149,6 +150,7 @@ impl RuleEvent {
                 | (Self::PostToolUse, HookEvent::PostToolUse)
                 | (Self::PostToolUseFailure, HookEvent::PostToolUseFailure)
                 | (Self::SessionStart, HookEvent::SessionStart)
+                | (Self::PreInvocation, HookEvent::PreInvocation)
                 | (Self::Stop, HookEvent::Stop)
         )
     }

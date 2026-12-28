@@ -2,7 +2,7 @@
 
 use agent_guard::engine::Engine;
 use agent_guard::policy_pack::{self, LoadOptions};
-use agent_guard::protocol::{self, Flavour, MAX_STDIN_BYTES};
+use agent_guard::protocol::{self, Flavour, HookEvent, MAX_STDIN_BYTES, MAX_STOP_STDIN_BYTES};
 use agent_guard::test_runner;
 use std::env;
 use std::ffi::OsString;
@@ -32,7 +32,8 @@ SUBCOMMANDS:
     session-end           Handle session-end lifecycle cleanup
 
 OPTIONS:
-    --flavour <FLAVOUR>   Output format: claude (default), decision, exit2, exit2ask
+    --flavour <FLAVOUR>   Output format: claude (default), decision, exit2, exit2ask, foundry-v1, agy-stop
+    --event <EVENT>       Default hook event name when omitted from stdin JSON
     --hint-only           Treat missing event names as PostToolUse hint hooks
     --config <PATH>       Path to base guard configuration file
     --policy-dir <DIR>    Additional policy pack directory (repeatable)
@@ -50,6 +51,7 @@ ENVIRONMENT:
 enum Command {
     Hook {
         flavour: Flavour,
+        event: Option<String>,
         hint_only: bool,
         load_opts: LoadOptions,
     },
@@ -175,6 +177,17 @@ fn parse_test_args(args: &[OsString]) -> Result<Command, String> {
     })
 }
 
+fn validate_event_arg(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--event must not be empty".into());
+    }
+    match HookEvent::parse(trimmed) {
+        HookEvent::Unknown(_) => Err(format!("unknown event: {trimmed}")),
+        _ => Ok(trimmed.to_string()),
+    }
+}
+
 fn parse_args(args: &[OsString]) -> Result<Command, String> {
     match args.first().and_then(|s| s.to_str()) {
         Some("check") => return parse_check_args(&args[1..]),
@@ -204,6 +217,7 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
     }
 
     let mut flavour = Flavour::Claude;
+    let mut event: Option<String> = None;
     let mut hint_only = false;
     let mut load_opts = LoadOptions::default();
     let mut i = 0;
@@ -215,6 +229,14 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
             "-V" | "--version" => return Ok(Command::Version),
             "-h" | "--help" => return Ok(Command::Help),
             "--hint-only" => hint_only = true,
+            "--event" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .ok_or("--event requires a valid UTF-8 value")?;
+                event = Some(validate_event_arg(val)?);
+            }
             "--flavour" | "--flavor" => {
                 i += 1;
                 let val = args
@@ -237,6 +259,10 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
             }
             "--allow-repo-config" => {
                 load_opts.allow_repo_config = true;
+            }
+            other if other.starts_with("--event=") => {
+                let (_, val) = other.split_once('=').unwrap();
+                event = Some(validate_event_arg(val)?);
             }
             other if other.starts_with("--flavour=") || other.starts_with("--flavor=") => {
                 let (_, val) = other.split_once('=').unwrap();
@@ -262,22 +288,21 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
 
     Ok(Command::Hook {
         flavour,
+        event,
         hint_only,
         load_opts,
     })
 }
 
-fn read_capped_stdin() -> Result<String, String> {
+fn read_capped_stdin(max_bytes: usize) -> Result<String, String> {
     let mut buf = Vec::new();
-    let limit = (MAX_STDIN_BYTES + 1) as u64;
+    let limit = (max_bytes + 1) as u64;
     io::stdin()
         .take(limit)
         .read_to_end(&mut buf)
         .map_err(|e| format!("failed to read stdin: {e}"))?;
-    if buf.len() > MAX_STDIN_BYTES {
-        return Err(format!(
-            "stdin exceeds maximum size of {MAX_STDIN_BYTES} bytes"
-        ));
+    if buf.len() > max_bytes {
+        return Err(format!("stdin exceeds maximum size of {max_bytes} bytes"));
     }
     String::from_utf8(buf).map_err(|e| format!("stdin is not valid UTF-8: {e}"))
 }
@@ -383,11 +408,18 @@ fn main() {
         }
         Command::Hook {
             flavour,
+            event,
             hint_only,
             load_opts,
         } => {
             if protocol::is_disabled() {
-                process::exit(0);
+                let output = protocol::allow_output_for_flavour(flavour);
+                if let Some(out) = output.stdout {
+                    let mut handle = io::stdout().lock();
+                    let _ = writeln!(handle, "{out}");
+                    let _ = handle.flush();
+                }
+                process::exit(output.exit_code);
             }
 
             let engine = match Engine::from_options(&load_opts) {
@@ -398,7 +430,7 @@ fn main() {
                 }
             };
 
-            let raw = match read_capped_stdin() {
+            let raw = match read_capped_stdin(MAX_STOP_STDIN_BYTES) {
                 Ok(s) => s,
                 Err(msg) => {
                     eprintln!("agent-guard: {msg}");
@@ -406,8 +438,29 @@ fn main() {
                 }
             };
 
-            let output =
-                protocol::process_stdin(&raw, flavour, hint_only, |req| engine.evaluate(req));
+            let effective_event = protocol::peek_effective_event(&raw, hint_only, event.as_deref());
+            let is_stop_event = effective_event.as_ref() == Some(&HookEvent::Stop);
+
+            if !is_stop_event && raw.len() > MAX_STDIN_BYTES {
+                eprintln!("agent-guard: stdin exceeds maximum size of {MAX_STDIN_BYTES} bytes");
+                process::exit(2);
+            }
+
+            if matches!(flavour, Flavour::FoundryV1 | Flavour::AgyStop)
+                && let Some(ref ev) = effective_event
+                && *ev != HookEvent::Stop
+            {
+                eprintln!("agent-guard: flavour '{flavour}' is only valid for Stop events");
+                process::exit(2);
+            }
+
+            let output = protocol::process_stdin_with_event(
+                &raw,
+                flavour,
+                hint_only,
+                event.as_deref(),
+                |req| engine.evaluate(req),
+            );
 
             if let Some(err) = output.stderr {
                 eprintln!("{err}");

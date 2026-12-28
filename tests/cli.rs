@@ -32,12 +32,13 @@ fn run_with_stdin(args: &[&str], stdin_data: &str, envs: &[(&str, &str)]) -> (i3
 fn test_version_and_help() {
     let (code, out, err) = run_with_stdin(&["--version"], "", &[]);
     assert_eq!(code, 0);
-    assert!(out.contains("agent-guard 0.1.0"), "stdout: {out}");
+    assert!(out.contains("agent-guard 0.2.0"), "stdout: {out}");
     assert!(err.is_empty());
 
     let (code, out, _) = run_with_stdin(&["--help"], "", &[]);
     assert_eq!(code, 0);
     assert!(out.contains("--flavour"));
+    assert!(out.contains("--event"));
     assert!(out.contains("--hint-only"));
     assert!(out.contains("--config"));
     assert!(out.contains("session-end"));
@@ -479,4 +480,102 @@ reason = "repo blocks deploy"
     assert!(err.contains("invalid TOML"), "stderr={err}");
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_cli_event_flag_stop_flavours_and_2mib_stdin_limit() {
+    // 1. Default foundry-v1 Allow on Stop event injected via --event Stop.
+    let (code, out, err) = run_with_stdin(
+        &["--flavour", "foundry-v1", "--event", "Stop"],
+        r#"{"last_assistant_message":"all done"}"#,
+        &[],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).expect("valid JSON");
+    assert_eq!(v["schemaVersion"], "agent-foundry.stop-hook.v1");
+    assert_eq!(v["decision"], "allow");
+    assert_eq!(v["severity"], "enforce");
+
+    // 2. --event=Stop syntax and agy-stop empty stdout on Allow.
+    let (code, out, err) = run_with_stdin(
+        &["--flavour=agy-stop", "--event=Stop"],
+        r#"{"assistantOutput":"ok"}"#,
+        &[],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(out.is_empty(), "expected empty stdout, got: {out}");
+
+    // 3. Stop hook accepts > 1 MiB and <= 2 MiB stdin payload.
+    let padding = "x".repeat(agent_guard::protocol::MAX_STDIN_BYTES + 1024);
+    let stop_payload = format!(r#"{{"last_assistant_message":"{padding}"}}"#);
+    assert!(stop_payload.len() > agent_guard::protocol::MAX_STDIN_BYTES);
+    assert!(stop_payload.len() <= agent_guard::protocol::MAX_STOP_STDIN_BYTES);
+    let (code, out, err) = run_with_stdin(
+        &["--flavour", "foundry-v1", "--event", "Stop"],
+        &stop_payload,
+        &[],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).expect("valid JSON");
+    assert_eq!(v["decision"], "allow");
+
+    // 4. Stop hook rejects > 2 MiB stdin payload with exit code 2.
+    let huge_stop = " ".repeat(agent_guard::protocol::MAX_STOP_STDIN_BYTES + 128);
+    let (code, _, err) = run_with_stdin(
+        &["--flavour", "foundry-v1", "--event", "Stop"],
+        &huge_stop,
+        &[],
+    );
+    assert_eq!(code, 2);
+    assert!(err.contains("exceeds maximum size"), "stderr={err}");
+
+    // 5. Shipped claude flavour without --event accepts 1.3 MiB Stop payload.
+    let pad_1_3m = "x".repeat(1_300_000);
+    let claude_stop =
+        format!(r#"{{"hook_event_name":"Stop","last_assistant_message":"{pad_1_3m}"}}"#);
+    let (code, out, err) = run_with_stdin(&["--flavour", "claude"], &claude_stop, &[]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(out.is_empty(), "expected empty stdout on allow, got: {out}");
+
+    // 6. > 1 MiB PreToolUse payload is rejected even when --event Stop or --flavour foundry-v1 is passed.
+    let big_tool = format!(
+        r#"{{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{{"command":"echo {padding}"}}}}"#
+    );
+    let (code, _, err) = run_with_stdin(
+        &["--flavour", "foundry-v1", "--event", "Stop"],
+        &big_tool,
+        &[],
+    );
+    assert_eq!(code, 2);
+    assert!(err.contains("exceeds maximum size"), "stderr={err}");
+
+    // 7. Unknown --event exits 2.
+    let (code, _, err) = run_with_stdin(&["--event", "Stpo"], "{}", &[]);
+    assert_eq!(code, 2);
+    assert!(err.contains("unknown event"), "stderr={err}");
+
+    // 8. Stop-only flavours on non-Stop event fail closed (exit 2).
+    for fl in ["foundry-v1", "agy-stop"] {
+        let (code, _, err) = run_with_stdin(
+            &["--flavour", fl],
+            r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}"#,
+            &[],
+        );
+        assert_eq!(code, 2, "flavour={fl}");
+        assert!(
+            err.contains("only valid for Stop events"),
+            "flavour={fl} stderr={err}"
+        );
+    }
+
+    // 9. AGENT_GUARD_DISABLE=1 with foundry-v1 emits canonical allow JSON.
+    let (code, out, err) = run_with_stdin(
+        &["--flavour", "foundry-v1", "--event", "Stop"],
+        r#"{"last_assistant_message":"ok"}"#,
+        &[("AGENT_GUARD_DISABLE", "1")],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let v: serde_json::Value = serde_json::from_str(out.trim()).expect("valid JSON");
+    assert_eq!(v["schemaVersion"], "agent-foundry.stop-hook.v1");
+    assert_eq!(v["decision"], "allow");
 }

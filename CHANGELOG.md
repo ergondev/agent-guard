@@ -6,12 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
 ### Added
 
 - Layered policy pack loader (`policies.d/*.toml`, `$AGENT_GUARD_POLICY_DIRS`, `--policy-dir`, opt-in repo-local `.agent-guard.toml`) with monotonic guard merging and symlink/size/file-count safety limits.
 - External subprocess policy plugin protocol (`[[plugins]]`, protocol v1) with shared wall-clock deadline enforcement, Unix process-group cleanup, and relative-command rejection.
 - Manifest overlay merging (`--manifest-overlay`) for `hookgen` and `install`.
 - Thin-overlay architecture guide (`docs/thin-overlay.md`) with example plugin and manifest overlay files.
+- Event aliases (`AfterAgent`, `after_agent_response`, `turn.end` -> `Stop`) and first-class `PreInvocation` event support across `protocol`, `config`, and `plugin`.
+- Validated `--event <EVENT>` / `--event=<EVENT>` CLI option to supply a default event name when omitted or blank in stdin JSON.
+- Stop-hook output flavours `foundry-v1` (`stop-hook-v1`) emitting `agent-foundry.stop-hook.v1` JSON (8192-char reason cap and canonical allow JSON on fail-open/disabled paths) and `agy-stop` emitting empty stdout on allow or `{"decision":"continue","reason":"..."}` on block.
+- 2 MiB stdin limit (`MAX_STOP_STDIN_BYTES`) for `Stop` events while preserving the 1 MiB limit (`MAX_STDIN_BYTES`) for non-Stop events.
+- Additive plugin protocol v1 extensions: `raw` payload field, `block_stop` (with required `reason` and validated optional `gate_id`), and `rewrite` (with required JSON object `updated_input`, `PreToolUse`-only enforcement, full guard/rule re-evaluation, and conflicting-rewrite escalation to `ask`).
+
+### Fixed
+
+- Stop events now emit blocking Stop wire output for `deny`, `ask`, and `block_stop` across all output flavours (never emitting `hookEventName: "PreToolUse"`).
+- Context output `hookEventName` now preserves `PreInvocation` and `Stop`.
+- Plugin failure details on `Stop` events are redacted so untrusted stderr cannot leak into Stop-hook reasons.
+- Stop-only flavours (`foundry-v1`, `agy-stop`) fail closed (exit 2) when invoked on non-Stop events.
 
 ## [0.1.0] - 2026-12-23
 

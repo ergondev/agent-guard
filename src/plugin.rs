@@ -225,6 +225,9 @@ struct PluginCommandPayload<'a> {
     redirections: Vec<PluginRedirection<'a>>,
 }
 
+/// Maximum allowed character length for a plugin-supplied `gate_id`.
+pub const MAX_GATE_ID_LEN: usize = 128;
+
 /// Versioned stdin JSON payload delivered to external policy plugins.
 #[derive(Debug, Serialize)]
 struct PluginRequestPayload<'a> {
@@ -235,6 +238,7 @@ struct PluginRequestPayload<'a> {
     cwd: &'a str,
     commands: Vec<PluginCommandPayload<'a>>,
     unparseable: bool,
+    raw: &'a Value,
 }
 
 fn canonical_event_name(event: &HookEvent) -> &str {
@@ -243,6 +247,7 @@ fn canonical_event_name(event: &HookEvent) -> &str {
         HookEvent::PostToolUse => "PostToolUse",
         HookEvent::PostToolUseFailure => "PostToolUseFailure",
         HookEvent::SessionStart => "SessionStart",
+        HookEvent::PreInvocation => "PreInvocation",
         HookEvent::Stop => "Stop",
         HookEvent::Unknown(s) => s.as_str(),
     }
@@ -294,6 +299,7 @@ pub fn build_plugin_payload(
         cwd: &request.cwd,
         commands,
         unparseable,
+        raw: &request.raw,
     };
     serde_json::to_vec(&payload).map_err(|e| format!("failed to serialize plugin payload: {e}"))
 }
@@ -305,6 +311,9 @@ enum PluginDecisionKind {
     Deny,
     Ask,
     Context,
+    #[serde(rename = "block_stop")]
+    BlockStop,
+    Rewrite,
 }
 
 #[derive(Debug, Deserialize)]
@@ -315,10 +324,14 @@ struct PluginResponse {
     reason: Option<String>,
     #[serde(default)]
     context: Option<String>,
+    #[serde(default)]
+    gate_id: Option<String>,
+    #[serde(default)]
+    updated_input: Option<Value>,
 }
 
 /// Normalised decision emitted by a single plugin invocation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PluginDecision {
     Allow {
         context: Option<String>,
@@ -333,6 +346,16 @@ pub enum PluginDecision {
     },
     Context {
         context: String,
+    },
+    BlockStop {
+        reason: String,
+        gate_id: Option<String>,
+        context: Option<String>,
+    },
+    Rewrite {
+        updated_input: Value,
+        reason: String,
+        context: Option<String>,
     },
 }
 
@@ -404,15 +427,30 @@ pub fn evaluate_plugin_with_deadline(
     payload: &[u8],
     overall_deadline: Instant,
 ) -> PluginDecision {
+    evaluate_plugin_with_deadline_opts(plugin, payload, overall_deadline, false)
+}
+
+/// Execute one external policy plugin, optionally redacting plugin stderr and error details
+/// (used on `Stop` events so untrusted text cannot leak into decision reasons).
+pub fn evaluate_plugin_with_deadline_opts(
+    plugin: &CompiledPlugin,
+    payload: &[u8],
+    overall_deadline: Instant,
+    redact_errors: bool,
+) -> PluginDecision {
+    let fail = |detail: String| -> PluginDecision {
+        if redact_errors {
+            on_error_decision(plugin, format!("policy plugin '{}' failed", plugin.id))
+        } else {
+            on_error_decision(plugin, detail)
+        }
+    };
     let now = Instant::now();
     if now >= overall_deadline {
-        return on_error_decision(
-            plugin,
-            format!(
-                "plugin '{}' skipped: total plugin time budget ({}ms) exceeded",
-                plugin.id, MAX_TOTAL_PLUGIN_BUDGET_MS
-            ),
-        );
+        return fail(format!(
+            "plugin '{}' skipped: total plugin time budget ({}ms) exceeded",
+            plugin.id, MAX_TOTAL_PLUGIN_BUDGET_MS
+        ));
     }
     let deadline = (now + Duration::from_millis(plugin.timeout_ms)).min(overall_deadline);
 
@@ -427,13 +465,10 @@ pub fn evaluate_plugin_with_deadline(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            return on_error_decision(
-                plugin,
-                format!(
-                    "plugin '{}' failed to spawn '{}': {e}",
-                    plugin.id, plugin.command
-                ),
-            );
+            return fail(format!(
+                "plugin '{}' failed to spawn '{}': {e}",
+                plugin.id, plugin.command
+            ));
         }
     };
     let child_pid = child.id();
@@ -450,10 +485,10 @@ pub fn evaluate_plugin_with_deadline(
         })
     {
         kill_and_reap(&mut child);
-        return on_error_decision(
-            plugin,
-            format!("plugin '{}' failed spawning stdin writer: {e}", plugin.id),
-        );
+        return fail(format!(
+            "plugin '{}' failed spawning stdin writer: {e}",
+            plugin.id
+        ));
     }
 
     let (stdout_tx, stdout_rx) = mpsc::channel();
@@ -479,10 +514,10 @@ pub fn evaluate_plugin_with_deadline(
         })
     {
         kill_and_reap(&mut child);
-        return on_error_decision(
-            plugin,
-            format!("plugin '{}' failed spawning stdout reader: {e}", plugin.id),
-        );
+        return fail(format!(
+            "plugin '{}' failed spawning stdout reader: {e}",
+            plugin.id
+        ));
     }
 
     let (stderr_tx, stderr_rx) = mpsc::channel();
@@ -507,10 +542,10 @@ pub fn evaluate_plugin_with_deadline(
         })
     {
         kill_and_reap(&mut child);
-        return on_error_decision(
-            plugin,
-            format!("plugin '{}' failed spawning stderr reader: {e}", plugin.id),
-        );
+        return fail(format!(
+            "plugin '{}' failed spawning stderr reader: {e}",
+            plugin.id
+        ));
     }
 
     let mut poll_ms = 2u64;
@@ -530,22 +565,16 @@ pub fn evaluate_plugin_with_deadline(
             }
             Err(e) => {
                 kill_and_reap(&mut child);
-                return on_error_decision(
-                    plugin,
-                    format!("plugin '{}' wait error: {e}", plugin.id),
-                );
+                return fail(format!("plugin '{}' wait error: {e}", plugin.id));
             }
         }
     };
 
     let Some(status) = status else {
-        return on_error_decision(
-            plugin,
-            format!(
-                "plugin '{}' timed out after {}ms",
-                plugin.id, plugin.timeout_ms
-            ),
-        );
+        return fail(format!(
+            "plugin '{}' timed out after {}ms",
+            plugin.id, plugin.timeout_ms
+        ));
     };
 
     let stdout_wait = deadline.saturating_duration_since(Instant::now());
@@ -553,13 +582,10 @@ pub fn evaluate_plugin_with_deadline(
         Ok(res) => res,
         Err(mpsc::RecvTimeoutError::Timeout) => {
             signal_process_group_kill(child_pid);
-            return on_error_decision(
-                plugin,
-                format!(
-                    "plugin '{}' timed out waiting for stdout to close after {}ms",
-                    plugin.id, plugin.timeout_ms
-                ),
-            );
+            return fail(format!(
+                "plugin '{}' timed out waiting for stdout to close after {}ms",
+                plugin.id, plugin.timeout_ms
+            ));
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             signal_process_group_kill(child_pid);
@@ -579,21 +605,15 @@ pub fn evaluate_plugin_with_deadline(
     let (stdout_bytes, oversized) = match stdout_res {
         Ok(pair) => pair,
         Err(e) => {
-            return on_error_decision(
-                plugin,
-                format!("plugin '{}' failed reading stdout: {e}", plugin.id),
-            );
+            return fail(format!("plugin '{}' failed reading stdout: {e}", plugin.id));
         }
     };
 
     if oversized {
-        return on_error_decision(
-            plugin,
-            format!(
-                "plugin '{}' stdout exceeded maximum size of {} bytes",
-                plugin.id, MAX_PLUGIN_STDOUT_BYTES
-            ),
-        );
+        return fail(format!(
+            "plugin '{}' stdout exceeded maximum size of {} bytes",
+            plugin.id, MAX_PLUGIN_STDOUT_BYTES
+        ));
     }
 
     if !status.success() {
@@ -606,39 +626,73 @@ pub fn evaluate_plugin_with_deadline(
         } else {
             format!("plugin '{}' failed ({code}): {stderr_text}", plugin.id)
         };
-        return on_error_decision(plugin, detail);
+        return fail(detail);
     }
 
     let stdout_str = match String::from_utf8(stdout_bytes) {
         Ok(s) => s,
         Err(e) => {
-            return on_error_decision(
-                plugin,
-                format!("plugin '{}' emitted non-UTF-8 stdout: {e}", plugin.id),
-            );
+            return fail(format!(
+                "plugin '{}' emitted non-UTF-8 stdout: {e}",
+                plugin.id
+            ));
         }
     };
 
     let trimmed = stdout_str.trim();
     if trimmed.is_empty() {
-        return on_error_decision(
-            plugin,
-            format!("plugin '{}' emitted empty stdout", plugin.id),
-        );
+        return fail(format!("plugin '{}' emitted empty stdout", plugin.id));
     }
 
     let resp: PluginResponse = match serde_json::from_str(trimmed) {
         Ok(r) => r,
         Err(e) => {
-            return on_error_decision(
-                plugin,
-                format!("plugin '{}' emitted invalid JSON response: {e}", plugin.id),
-            );
+            return fail(format!(
+                "plugin '{}' emitted invalid JSON response: {e}",
+                plugin.id
+            ));
         }
     };
 
+    if resp.updated_input.is_some() && resp.decision != PluginDecisionKind::Rewrite {
+        return fail(format!(
+            "plugin '{}' returned updated_input with non-rewrite decision",
+            plugin.id
+        ));
+    }
+    if resp.gate_id.is_some() && resp.decision != PluginDecisionKind::BlockStop {
+        return fail(format!(
+            "plugin '{}' returned gate_id with non-block_stop decision",
+            plugin.id
+        ));
+    }
+
     let reason = non_empty_opt(resp.reason);
     let context = non_empty_opt(resp.context);
+    let gate_id = match resp.gate_id {
+        Some(raw) => {
+            if raw.trim().is_empty() {
+                return fail(format!(
+                    "plugin '{}' returned empty or whitespace-only gate_id",
+                    plugin.id
+                ));
+            }
+            if raw.chars().any(char::is_control) {
+                return fail(format!(
+                    "plugin '{}' returned invalid gate_id containing control characters",
+                    plugin.id
+                ));
+            }
+            if raw.chars().count() > MAX_GATE_ID_LEN {
+                return fail(format!(
+                    "plugin '{}' returned gate_id exceeding {MAX_GATE_ID_LEN} characters",
+                    plugin.id
+                ));
+            }
+            Some(raw)
+        }
+        None => None,
+    };
 
     match resp.decision {
         PluginDecisionKind::Allow => PluginDecision::Allow { context },
@@ -659,5 +713,27 @@ pub fn evaluate_plugin_with_deadline(
                 PluginDecision::Context { context: ctx }
             }
         }
+        PluginDecisionKind::BlockStop => match reason {
+            Some(reason) => PluginDecision::BlockStop {
+                reason,
+                gate_id,
+                context,
+            },
+            None => fail(format!(
+                "plugin '{}' returned block_stop without a non-empty reason",
+                plugin.id
+            )),
+        },
+        PluginDecisionKind::Rewrite => match resp.updated_input {
+            Some(updated_input) if updated_input.is_object() => PluginDecision::Rewrite {
+                updated_input,
+                reason: reason.unwrap_or_default(),
+                context,
+            },
+            _ => fail(format!(
+                "plugin '{}' returned rewrite without a JSON object updated_input",
+                plugin.id
+            )),
+        },
     }
 }
