@@ -200,7 +200,7 @@ fn extract_object_map(v: &Value) -> Option<Map<String, Value>> {
     }
 }
 
-fn apply_input_aliases(ti: &mut Map<String, Value>) {
+pub(crate) fn apply_input_aliases(ti: &mut Map<String, Value>) {
     const ALIASES: &[(&str, &str)] = &[
         ("CommandLine", "command"),
         ("TargetFile", "file_path"),

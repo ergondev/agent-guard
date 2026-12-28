@@ -465,13 +465,10 @@ pub fn evaluate_plugin_with_deadline_opts(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            return on_error_decision(
-                plugin,
-                format!(
-                    "plugin '{}' failed to spawn '{}': {e}",
-                    plugin.id, plugin.command
-                ),
-            );
+            return fail(format!(
+                "plugin '{}' failed to spawn '{}': {e}",
+                plugin.id, plugin.command
+            ));
         }
     };
     let child_pid = child.id();
@@ -488,10 +485,10 @@ pub fn evaluate_plugin_with_deadline_opts(
         })
     {
         kill_and_reap(&mut child);
-        return on_error_decision(
-            plugin,
-            format!("plugin '{}' failed spawning stdin writer: {e}", plugin.id),
-        );
+        return fail(format!(
+            "plugin '{}' failed spawning stdin writer: {e}",
+            plugin.id
+        ));
     }
 
     let (stdout_tx, stdout_rx) = mpsc::channel();
@@ -517,10 +514,10 @@ pub fn evaluate_plugin_with_deadline_opts(
         })
     {
         kill_and_reap(&mut child);
-        return on_error_decision(
-            plugin,
-            format!("plugin '{}' failed spawning stdout reader: {e}", plugin.id),
-        );
+        return fail(format!(
+            "plugin '{}' failed spawning stdout reader: {e}",
+            plugin.id
+        ));
     }
 
     let (stderr_tx, stderr_rx) = mpsc::channel();
@@ -545,10 +542,10 @@ pub fn evaluate_plugin_with_deadline_opts(
         })
     {
         kill_and_reap(&mut child);
-        return on_error_decision(
-            plugin,
-            format!("plugin '{}' failed spawning stderr reader: {e}", plugin.id),
-        );
+        return fail(format!(
+            "plugin '{}' failed spawning stderr reader: {e}",
+            plugin.id
+        ));
     }
 
     let mut poll_ms = 2u64;
@@ -568,22 +565,16 @@ pub fn evaluate_plugin_with_deadline_opts(
             }
             Err(e) => {
                 kill_and_reap(&mut child);
-                return on_error_decision(
-                    plugin,
-                    format!("plugin '{}' wait error: {e}", plugin.id),
-                );
+                return fail(format!("plugin '{}' wait error: {e}", plugin.id));
             }
         }
     };
 
     let Some(status) = status else {
-        return on_error_decision(
-            plugin,
-            format!(
-                "plugin '{}' timed out after {}ms",
-                plugin.id, plugin.timeout_ms
-            ),
-        );
+        return fail(format!(
+            "plugin '{}' timed out after {}ms",
+            plugin.id, plugin.timeout_ms
+        ));
     };
 
     let stdout_wait = deadline.saturating_duration_since(Instant::now());
@@ -591,13 +582,10 @@ pub fn evaluate_plugin_with_deadline_opts(
         Ok(res) => res,
         Err(mpsc::RecvTimeoutError::Timeout) => {
             signal_process_group_kill(child_pid);
-            return on_error_decision(
-                plugin,
-                format!(
-                    "plugin '{}' timed out waiting for stdout to close after {}ms",
-                    plugin.id, plugin.timeout_ms
-                ),
-            );
+            return fail(format!(
+                "plugin '{}' timed out waiting for stdout to close after {}ms",
+                plugin.id, plugin.timeout_ms
+            ));
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             signal_process_group_kill(child_pid);
@@ -617,21 +605,15 @@ pub fn evaluate_plugin_with_deadline_opts(
     let (stdout_bytes, oversized) = match stdout_res {
         Ok(pair) => pair,
         Err(e) => {
-            return on_error_decision(
-                plugin,
-                format!("plugin '{}' failed reading stdout: {e}", plugin.id),
-            );
+            return fail(format!("plugin '{}' failed reading stdout: {e}", plugin.id));
         }
     };
 
     if oversized {
-        return on_error_decision(
-            plugin,
-            format!(
-                "plugin '{}' stdout exceeded maximum size of {} bytes",
-                plugin.id, MAX_PLUGIN_STDOUT_BYTES
-            ),
-        );
+        return fail(format!(
+            "plugin '{}' stdout exceeded maximum size of {} bytes",
+            plugin.id, MAX_PLUGIN_STDOUT_BYTES
+        ));
     }
 
     if !status.success() {

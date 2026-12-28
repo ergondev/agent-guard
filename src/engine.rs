@@ -204,12 +204,17 @@ impl Engine {
             Decision::Ask { reason }
         } else if let Some((updated_input, reason)) = rewrite {
             // Re-evaluate the rewritten input against all built-in guards and declarative rules
-            // (including unparseable shell checks) so a plugin rewrite can never bypass policy.
+            // (including input alias normalisation and unparseable shell checks) so a plugin
+            // rewrite can never bypass policy.
+            let mut normalised_input = updated_input.clone();
+            if let Some(map) = normalised_input.as_object_mut() {
+                protocol::apply_input_aliases(map);
+            }
             let rewritten_req = HookRequest {
                 event: request.event.clone(),
                 raw_event: request.raw_event.clone(),
                 tool_name: request.tool_name.clone(),
-                tool_input: updated_input.clone(),
+                tool_input: normalised_input,
                 cwd: request.cwd.clone(),
                 raw: request.raw.clone(),
             };
