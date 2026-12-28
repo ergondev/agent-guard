@@ -562,6 +562,37 @@ reason = "advisory note"
         .collect();
     assert!(allowed_sources.contains(&obj["source"].as_str().unwrap()));
     assert!(!allowed_sources.contains(&"disabled"));
+
+    // Verify plugin & decision-event gate_id schema patterns match runtime is_valid_gate_id.
+    let plugin_gate_pat = plugin_schema["$defs"]["response"]["properties"]["gate_id"]["pattern"]
+        .as_str()
+        .unwrap();
+    let event_gate_pat = decision_schema["properties"]["gate_id"]["pattern"]
+        .as_str()
+        .unwrap();
+    assert_eq!(plugin_gate_pat, "^[A-Za-z0-9._:/-]+$");
+    assert_eq!(event_gate_pat, plugin_gate_pat);
+    let gate_rx = agent_guard::rx::Re::try_new(plugin_gate_pat).unwrap();
+    let too_long = "a".repeat(agent_guard::plugin::MAX_GATE_ID_LEN + 1);
+    for sample in [
+        "verify-gate",
+        "ci/x:1._-",
+        ".leading-dot",
+        "bad gate",
+        "bad\tgate",
+        "bad$gate",
+        "",
+        too_long.as_str(),
+    ] {
+        let rx_ok = !sample.is_empty()
+            && sample.len() <= agent_guard::plugin::MAX_GATE_ID_LEN
+            && gate_rx.0.is_match(sample).unwrap_or(false);
+        assert_eq!(
+            agent_guard::plugin::is_valid_gate_id(sample),
+            rx_ok,
+            "runtime vs schema mismatch on gate_id sample {sample:?}"
+        );
+    }
 }
 
 #[cfg(unix)]
