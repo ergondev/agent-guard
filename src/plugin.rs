@@ -225,6 +225,9 @@ struct PluginCommandPayload<'a> {
     redirections: Vec<PluginRedirection<'a>>,
 }
 
+/// Maximum allowed character length for a plugin-supplied `gate_id`.
+pub const MAX_GATE_ID_LEN: usize = 128;
+
 /// Versioned stdin JSON payload delivered to external policy plugins.
 #[derive(Debug, Serialize)]
 struct PluginRequestPayload<'a> {
@@ -235,6 +238,7 @@ struct PluginRequestPayload<'a> {
     cwd: &'a str,
     commands: Vec<PluginCommandPayload<'a>>,
     unparseable: bool,
+    raw: &'a Value,
 }
 
 fn canonical_event_name(event: &HookEvent) -> &str {
@@ -243,6 +247,7 @@ fn canonical_event_name(event: &HookEvent) -> &str {
         HookEvent::PostToolUse => "PostToolUse",
         HookEvent::PostToolUseFailure => "PostToolUseFailure",
         HookEvent::SessionStart => "SessionStart",
+        HookEvent::PreInvocation => "PreInvocation",
         HookEvent::Stop => "Stop",
         HookEvent::Unknown(s) => s.as_str(),
     }
@@ -294,6 +299,7 @@ pub fn build_plugin_payload(
         cwd: &request.cwd,
         commands,
         unparseable,
+        raw: &request.raw,
     };
     serde_json::to_vec(&payload).map_err(|e| format!("failed to serialize plugin payload: {e}"))
 }
@@ -305,6 +311,9 @@ enum PluginDecisionKind {
     Deny,
     Ask,
     Context,
+    #[serde(rename = "block_stop")]
+    BlockStop,
+    Rewrite,
 }
 
 #[derive(Debug, Deserialize)]
@@ -315,10 +324,14 @@ struct PluginResponse {
     reason: Option<String>,
     #[serde(default)]
     context: Option<String>,
+    #[serde(default)]
+    gate_id: Option<String>,
+    #[serde(default)]
+    updated_input: Option<Value>,
 }
 
 /// Normalised decision emitted by a single plugin invocation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PluginDecision {
     Allow {
         context: Option<String>,
@@ -333,6 +346,16 @@ pub enum PluginDecision {
     },
     Context {
         context: String,
+    },
+    BlockStop {
+        reason: String,
+        gate_id: Option<String>,
+        context: Option<String>,
+    },
+    Rewrite {
+        updated_input: Value,
+        reason: String,
+        context: Option<String>,
     },
 }
 
@@ -639,6 +662,30 @@ pub fn evaluate_plugin_with_deadline(
 
     let reason = non_empty_opt(resp.reason);
     let context = non_empty_opt(resp.context);
+    let gate_id = match resp.gate_id {
+        Some(raw) => {
+            if raw.chars().any(char::is_control) {
+                return on_error_decision(
+                    plugin,
+                    format!(
+                        "plugin '{}' returned invalid gate_id containing control characters",
+                        plugin.id
+                    ),
+                );
+            }
+            if raw.chars().count() > MAX_GATE_ID_LEN {
+                return on_error_decision(
+                    plugin,
+                    format!(
+                        "plugin '{}' returned gate_id exceeding {MAX_GATE_ID_LEN} characters",
+                        plugin.id
+                    ),
+                );
+            }
+            non_empty_opt(Some(raw))
+        }
+        None => None,
+    };
 
     match resp.decision {
         PluginDecisionKind::Allow => PluginDecision::Allow { context },
@@ -659,5 +706,33 @@ pub fn evaluate_plugin_with_deadline(
                 PluginDecision::Context { context: ctx }
             }
         }
+        PluginDecisionKind::BlockStop => match reason {
+            Some(reason) => PluginDecision::BlockStop {
+                reason,
+                gate_id,
+                context,
+            },
+            None => on_error_decision(
+                plugin,
+                format!(
+                    "plugin '{}' returned block_stop without a non-empty reason",
+                    plugin.id
+                ),
+            ),
+        },
+        PluginDecisionKind::Rewrite => match resp.updated_input {
+            Some(updated_input) if updated_input.is_object() => PluginDecision::Rewrite {
+                updated_input,
+                reason: reason.unwrap_or_default(),
+                context,
+            },
+            _ => on_error_decision(
+                plugin,
+                format!(
+                    "plugin '{}' returned rewrite without a JSON object updated_input",
+                    plugin.id
+                ),
+            ),
+        },
     }
 }

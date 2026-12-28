@@ -20,7 +20,7 @@ A fast, fail-closed policy-enforcement hook engine for coding agents.
 Requires Rust (edition 2024, stable toolchain):
 
 ```bash
-cargo install --git https://github.com/ergondev/agent-guard --tag v0.1.0
+cargo install --git https://github.com/ergondev/agent-guard --tag v0.2.0
 ```
 
 Or clone and build locally:
@@ -81,14 +81,16 @@ Set `AGENT_GUARD_DISABLE=1` to bypass hook evaluation temporarily when debugging
 
 ## Supported Providers and Hook Flavours
 
-`agent-guard` supports four protocol output flavours via `--flavour <flavour>`:
+`agent-guard` supports six protocol output flavours via `--flavour <flavour>` (plus optional `--event <EVENT>` to supply a default event name when omitted from stdin JSON):
 
-| Flavour | Deny behaviour | Ask behaviour | Context / hint output |
+| Flavour | Deny / block behaviour | Ask behaviour | Context / hint output |
 | :--- | :--- | :--- | :--- |
-| `claude` (default) | Exit 0 with `hookSpecificOutput.permissionDecision = "deny"` JSON | Exit 0 with `permissionDecision = "ask"` JSON | `hookSpecificOutput.additionalContext` JSON |
+| `claude` (default) | Exit 0 with `hookSpecificOutput.permissionDecision = "deny"` JSON (`{"decision": "block", "reason": ...}` on `block_stop`) | Exit 0 with `permissionDecision = "ask"` JSON | `hookSpecificOutput.additionalContext` JSON |
 | `decision` | Exit 0 with `{"decision": "deny", "reason": ...}` JSON | Exit 0 with `{"decision": "ask", "reason": ...}` JSON | `{"additionalContext": ...}` JSON |
 | `exit2` | Exit 2 with reason on stderr | Exit 2 with reason on stderr | Exit 0 (or JSON on `--hint-only`) |
 | `exit2ask` | Exit 2 with reason on stderr | Exit 0 with `{"decision": "ask", "reason": ...}` JSON | Exit 0 (or JSON on `--hint-only`) |
+| `foundry-v1` (`stop-hook-v1`) | Exit 0 with `agent-foundry.stop-hook.v1` JSON (`"decision": "block"`, `gateId`, `reason`, `"severity": "enforce"`) | Treated as block in Stop-hook JSON | Exit 0 with `agent-foundry.stop-hook.v1` `"decision": "allow"` JSON |
+| `agy-stop` | Exit 0 with `{"decision": "continue", "reason": ...}` JSON | Treated as continue in Stop-hook JSON | Exit 0 with empty stdout |
 
 Provider wiring is defined in [`manifest.json`](manifest.json):
 
@@ -162,7 +164,7 @@ reason = "Force pushing is forbidden by policy"
 
 Supported rule fields:
 - `id` (required), `description`, `priority` (default `0`)
-- `events`: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SessionStart`, `Stop`
+- `events`: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SessionStart`, `PreInvocation`, `Stop` (also matches `AfterAgent`, `after_agent_response`, and `turn.end`)
 - `tools`: Tool names to match
 - `command_head`: Base command names extracted from parsed shell segments
 - `command_regex`, `path_globs`, `path_regex`, `content_regex`
@@ -171,7 +173,7 @@ Supported rule fields:
 
 ## Fail-Closed Shell Parser and Hook Protocol Guarantees
 
-- **Bounded stdin and protocol handling**: Stdin is capped at 1 MiB, and oversized stdin or invalid UTF-8 exits with code 2. Empty stdin, malformed JSON payloads, and unexpected evaluator panics fail open (exit 0) in `src/protocol.rs` so broken harness payloads do not wedge an agent session.
+- **Bounded stdin and protocol handling**: Stdin is capped at 1 MiB for tool hooks and 2 MiB for Stop hooks (`MAX_STOP_STDIN_BYTES`). Oversized stdin or invalid UTF-8 exits with code 2. Empty stdin, malformed JSON payloads, and unexpected evaluator panics fail open (exit 0) in `src/protocol.rs` so broken harness payloads do not wedge an agent session.
 - **Fail-closed shell parsing**: Unparseable shell commands inside valid JSON payloads never silently pass. They trigger `[defaults].on_unparseable` (default: `"ask"`).
 - **Full command decomposition**: Splits compound commands (`&&`, `||`, `;`, `|`, `&`, newlines), inspects nested `$(...)` and backtick substitutions, strips wrapper commands (`sudo`, `env`, `nohup`, `timeout`, `command`, `exec`), and recurses into `sh -c` / `bash -c` strings.
 - **Unparseable detection**: Unmatched quotes, deeply nested substitutions, unsupported shell constructs, or ambiguous quoting flag the command as unparseable and trigger `[defaults].on_unparseable`.

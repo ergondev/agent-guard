@@ -66,7 +66,9 @@ impl Engine {
     /// Evaluate a normalised [`HookRequest`] and return a deterministic [`Decision`].
     pub fn evaluate(&self, request: &HookRequest) -> Decision {
         let mut deny_reason: Option<String> = None;
+        let mut block_stop: Option<(String, Option<String>)> = None;
         let mut ask_reason: Option<String> = None;
+        let mut rewrite: Option<(Value, String)> = None;
         let mut contexts: Vec<String> = Vec::new();
 
         let raw_command = protocol::command_of(&request.tool_input);
@@ -189,8 +191,32 @@ impl Engine {
                                 }
                                 break;
                             }
+                            PluginDecision::BlockStop {
+                                reason,
+                                gate_id,
+                                context,
+                            } => {
+                                if block_stop.is_none() {
+                                    block_stop = Some((reason, gate_id));
+                                }
+                                if let Some(ctx) = context {
+                                    contexts.push(ctx);
+                                }
+                            }
                             PluginDecision::Ask { reason, context } => {
                                 record_ask(&mut ask_reason, reason);
+                                if let Some(ctx) = context {
+                                    contexts.push(ctx);
+                                }
+                            }
+                            PluginDecision::Rewrite {
+                                updated_input,
+                                reason,
+                                context,
+                            } => {
+                                if rewrite.is_none() {
+                                    rewrite = Some((updated_input, reason));
+                                }
                                 if let Some(ctx) = context {
                                     contexts.push(ctx);
                                 }
@@ -212,11 +238,18 @@ impl Engine {
             }
         }
 
-        // 6. Deterministic precedence: deny > ask > allow (with collected context on allow).
+        // 6. Deterministic precedence: deny > block_stop > ask > rewrite > context > allow.
         if let Some(reason) = deny_reason {
             Decision::Deny { reason }
+        } else if let Some((reason, gate_id)) = block_stop {
+            Decision::BlockStop { reason, gate_id }
         } else if let Some(reason) = ask_reason {
             Decision::Ask { reason }
+        } else if let Some((updated_input, reason)) = rewrite {
+            Decision::Rewrite {
+                updated_input,
+                reason,
+            }
         } else if !contexts.is_empty() {
             Decision::Context {
                 context: contexts.join("\n"),

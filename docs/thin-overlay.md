@@ -83,9 +83,17 @@ on_error = "ask"
       "redirections": []
     }
   ],
-  "unparseable": false
+  "unparseable": false,
+  "raw": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_input": { "command": "git push --force" },
+    "cwd": "/workspace/project"
+  }
 }
 ```
+
+The `raw` field carries the full hook payload so plugins can inspect lifecycle fields on `Stop`, `PostToolUse`, `PostToolUseFailure`, `SessionStart`, and `PreInvocation` events (such as `last_assistant_message`, `assistantOutput`, `transcript_path`, `tool_response`, `error`, `source`, or `conversationId`).
 
 **Stdout response:**
 
@@ -97,7 +105,19 @@ on_error = "ask"
 }
 ```
 
-Valid `decision` values are `"allow"`, `"deny"`, `"ask"`, and `"context"`.
+Valid `decision` values are `"allow"`, `"deny"`, `"ask"`, `"context"`, `"block_stop"`, and `"rewrite"`:
+
+- `"block_stop"` requires a non-empty `reason` and accepts an optional `gate_id` (max 128 characters, no control characters).
+- `"rewrite"` requires `updated_input` to be a JSON object and accepts an optional `reason`.
+- Invalid combinations fail closed via the plugin's `on_error` policy.
+- Evaluation precedence is strictly `deny > block_stop > ask > rewrite > context > allow`.
+
+### Stop Hooks and `--event`
+
+- Provider aliases `"AfterAgent"`, `"after_agent_response"`, and `"turn.end"` normalise to `Stop`. `"PreInvocation"` is supported as a first-class event in `events = ["PreInvocation"]`.
+- Pass `--event <EVENT>` (or `--event=<EVENT>`) to set a default event name when a harness omits `hook_event_name`, `hookEventName`, and `event` from stdin JSON. Existing non-empty event fields are never overridden.
+- Stop hooks accept up to 2 MiB on stdin (`MAX_STOP_STDIN_BYTES`); other hooks remain capped at 1 MiB (`MAX_STDIN_BYTES`).
+- Output flavours `--flavour foundry-v1` (alias `stop-hook-v1`) emit `agent-foundry.stop-hook.v1` JSON, and `--flavour agy-stop` emits empty stdout on allow or `{"decision":"continue","reason":"..."}` on block.
 
 ### Execution and Cleanup Guarantees
 

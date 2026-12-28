@@ -2,7 +2,7 @@
 
 use agent_guard::engine::Engine;
 use agent_guard::policy_pack::{self, LoadOptions};
-use agent_guard::protocol::{self, Flavour, MAX_STDIN_BYTES};
+use agent_guard::protocol::{self, Flavour, HookEvent, MAX_STDIN_BYTES, MAX_STOP_STDIN_BYTES};
 use agent_guard::test_runner;
 use std::env;
 use std::ffi::OsString;
@@ -32,7 +32,8 @@ SUBCOMMANDS:
     session-end           Handle session-end lifecycle cleanup
 
 OPTIONS:
-    --flavour <FLAVOUR>   Output format: claude (default), decision, exit2, exit2ask
+    --flavour <FLAVOUR>   Output format: claude (default), decision, exit2, exit2ask, foundry-v1, agy-stop
+    --event <EVENT>       Default hook event name when omitted from stdin JSON
     --hint-only           Treat missing event names as PostToolUse hint hooks
     --config <PATH>       Path to base guard configuration file
     --policy-dir <DIR>    Additional policy pack directory (repeatable)
@@ -50,6 +51,7 @@ ENVIRONMENT:
 enum Command {
     Hook {
         flavour: Flavour,
+        event: Option<String>,
         hint_only: bool,
         load_opts: LoadOptions,
     },
@@ -204,6 +206,7 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
     }
 
     let mut flavour = Flavour::Claude;
+    let mut event: Option<String> = None;
     let mut hint_only = false;
     let mut load_opts = LoadOptions::default();
     let mut i = 0;
@@ -215,6 +218,14 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
             "-V" | "--version" => return Ok(Command::Version),
             "-h" | "--help" => return Ok(Command::Help),
             "--hint-only" => hint_only = true,
+            "--event" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .ok_or("--event requires a valid UTF-8 value")?;
+                event = Some(val.to_string());
+            }
             "--flavour" | "--flavor" => {
                 i += 1;
                 let val = args
@@ -237,6 +248,10 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
             }
             "--allow-repo-config" => {
                 load_opts.allow_repo_config = true;
+            }
+            other if other.starts_with("--event=") => {
+                let (_, val) = other.split_once('=').unwrap();
+                event = Some(val.to_string());
             }
             other if other.starts_with("--flavour=") || other.starts_with("--flavor=") => {
                 let (_, val) = other.split_once('=').unwrap();
@@ -262,22 +277,21 @@ fn parse_args(args: &[OsString]) -> Result<Command, String> {
 
     Ok(Command::Hook {
         flavour,
+        event,
         hint_only,
         load_opts,
     })
 }
 
-fn read_capped_stdin() -> Result<String, String> {
+fn read_capped_stdin(max_bytes: usize) -> Result<String, String> {
     let mut buf = Vec::new();
-    let limit = (MAX_STDIN_BYTES + 1) as u64;
+    let limit = (max_bytes + 1) as u64;
     io::stdin()
         .take(limit)
         .read_to_end(&mut buf)
         .map_err(|e| format!("failed to read stdin: {e}"))?;
-    if buf.len() > MAX_STDIN_BYTES {
-        return Err(format!(
-            "stdin exceeds maximum size of {MAX_STDIN_BYTES} bytes"
-        ));
+    if buf.len() > max_bytes {
+        return Err(format!("stdin exceeds maximum size of {max_bytes} bytes"));
     }
     String::from_utf8(buf).map_err(|e| format!("stdin is not valid UTF-8: {e}"))
 }
@@ -383,6 +397,7 @@ fn main() {
         }
         Command::Hook {
             flavour,
+            event,
             hint_only,
             load_opts,
         } => {
@@ -398,7 +413,17 @@ fn main() {
                 }
             };
 
-            let raw = match read_capped_stdin() {
+            let is_stop_mode = matches!(flavour, Flavour::FoundryV1 | Flavour::AgyStop)
+                || event
+                    .as_deref()
+                    .is_some_and(|e| HookEvent::parse(e) == HookEvent::Stop);
+            let max_bytes = if is_stop_mode {
+                MAX_STOP_STDIN_BYTES
+            } else {
+                MAX_STDIN_BYTES
+            };
+
+            let raw = match read_capped_stdin(max_bytes) {
                 Ok(s) => s,
                 Err(msg) => {
                     eprintln!("agent-guard: {msg}");
@@ -406,8 +431,13 @@ fn main() {
                 }
             };
 
-            let output =
-                protocol::process_stdin(&raw, flavour, hint_only, |req| engine.evaluate(req));
+            let output = protocol::process_stdin_with_event(
+                &raw,
+                flavour,
+                hint_only,
+                event.as_deref(),
+                |req| engine.evaluate(req),
+            );
 
             if let Some(err) = output.stderr {
                 eprintln!("{err}");

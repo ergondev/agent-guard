@@ -7,8 +7,11 @@ use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 
-/// Maximum total stdin payload size accepted by the CLI (`1 MiB`).
+/// Maximum total stdin payload size accepted for non-Stop hooks (`1 MiB`).
 pub const MAX_STDIN_BYTES: usize = 1_048_576;
+
+/// Maximum total stdin payload size accepted for Stop hooks (`2 MiB`, per `agent-foundry.stop-hook.v1`).
+pub const MAX_STOP_STDIN_BYTES: usize = 2 * 1024 * 1024;
 
 pub use crate::config::{CompiledConfig, GuardConfig};
 
@@ -30,6 +33,10 @@ pub enum Flavour {
     Exit2,
     /// Exit code 2 on deny; JSON `{"decision": "ask", ...}` with exit 0 on ask.
     Exit2Ask,
+    /// Canonical `agent-foundry.stop-hook.v1` JSON output (exit 0).
+    FoundryV1,
+    /// Antigravity Stop-hook JSON output: empty on allow, `{"decision":"continue","reason":...}` on block (exit 0).
+    AgyStop,
 }
 
 impl FromStr for Flavour {
@@ -41,6 +48,8 @@ impl FromStr for Flavour {
             "decision" => Ok(Self::Decision),
             "exit2" => Ok(Self::Exit2),
             "exit2ask" => Ok(Self::Exit2Ask),
+            "foundry-v1" | "stop-hook-v1" => Ok(Self::FoundryV1),
+            "agy-stop" => Ok(Self::AgyStop),
             other => Err(format!("unknown flavour: {other}")),
         }
     }
@@ -53,6 +62,8 @@ impl fmt::Display for Flavour {
             Self::Decision => f.write_str("decision"),
             Self::Exit2 => f.write_str("exit2"),
             Self::Exit2Ask => f.write_str("exit2ask"),
+            Self::FoundryV1 => f.write_str("foundry-v1"),
+            Self::AgyStop => f.write_str("agy-stop"),
         }
     }
 }
@@ -64,6 +75,7 @@ pub enum HookEvent {
     PostToolUse,
     PostToolUseFailure,
     SessionStart,
+    PreInvocation,
     Stop,
     Unknown(String),
 }
@@ -76,7 +88,8 @@ impl HookEvent {
             "posttooluse" | "aftertool" => Self::PostToolUse,
             "posttoolusefailure" => Self::PostToolUseFailure,
             "sessionstart" => Self::SessionStart,
-            "stop" => Self::Stop,
+            "preinvocation" => Self::PreInvocation,
+            "stop" | "afteragent" | "afteragentresponse" | "turn.end" => Self::Stop,
             other => Self::Unknown(other.to_string()),
         }
     }
@@ -112,6 +125,7 @@ pub enum Decision {
     },
     BlockStop {
         reason: String,
+        gate_id: Option<String>,
     },
 }
 
@@ -308,22 +322,43 @@ pub fn format_output(request: &HookRequest, flavour: Flavour, decision: &Decisio
         || (flavour == Flavour::Claude && request.raw.get("turn_id").is_none());
 
     match decision {
-        Decision::Allow => HookOutput::allow(),
-        Decision::Deny { reason } => emit_deny(reason, flavour, false),
-        Decision::Ask { reason } => emit_deny(reason, flavour, can_ask),
-        Decision::BlockStop { reason } => {
-            if flavour == Flavour::Claude && !reason.is_empty() {
-                HookOutput {
+        Decision::Allow => match flavour {
+            Flavour::FoundryV1 => foundry_v1_allow(),
+            _ => HookOutput::allow(),
+        },
+        Decision::Deny { reason } => emit_deny(reason, flavour, false, None),
+        Decision::Ask { reason } => emit_deny(reason, flavour, can_ask, None),
+        Decision::BlockStop { reason, gate_id } => {
+            if reason.is_empty() {
+                return match flavour {
+                    Flavour::FoundryV1 => foundry_v1_allow(),
+                    _ => HookOutput::allow(),
+                };
+            }
+            match flavour {
+                Flavour::Claude => HookOutput {
                     exit_code: 0,
                     stdout: Some(json!({"decision": "block", "reason": reason}).to_string()),
                     stderr: None,
+                },
+                Flavour::FoundryV1 => foundry_v1_block(reason, gate_id.as_deref()),
+                Flavour::AgyStop => agy_stop_continue(reason),
+                Flavour::Exit2 | Flavour::Exit2Ask | Flavour::Decision => {
+                    emit_deny(reason, flavour, false, gate_id.as_deref())
                 }
-            } else {
-                HookOutput::allow()
             }
         }
         Decision::Context { context } => {
             if context.is_empty() {
+                return match flavour {
+                    Flavour::FoundryV1 => foundry_v1_allow(),
+                    _ => HookOutput::allow(),
+                };
+            }
+            if flavour == Flavour::FoundryV1 {
+                return foundry_v1_allow();
+            }
+            if flavour == Flavour::AgyStop {
                 return HookOutput::allow();
             }
             let event_name =
@@ -376,13 +411,55 @@ pub fn format_output(request: &HookRequest, flavour: Flavour, decision: &Decisio
                 } else {
                     reason.as_str()
                 };
-                emit_deny(fallback_reason, flavour, can_ask)
+                emit_deny(fallback_reason, flavour, can_ask, None)
             }
         }
     }
 }
 
-fn emit_deny(reason: &str, flavour: Flavour, ask: bool) -> HookOutput {
+fn foundry_v1_allow() -> HookOutput {
+    let v = json!({
+        "schemaVersion": "agent-foundry.stop-hook.v1",
+        "decision": "allow",
+        "gateId": null,
+        "reason": null,
+        "severity": "enforce",
+    });
+    HookOutput {
+        exit_code: 0,
+        stdout: Some(v.to_string()),
+        stderr: None,
+    }
+}
+
+fn foundry_v1_block(reason: &str, gate_id: Option<&str>) -> HookOutput {
+    let gid = gate_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("agent-guard");
+    let v = json!({
+        "schemaVersion": "agent-foundry.stop-hook.v1",
+        "decision": "block",
+        "gateId": gid,
+        "reason": reason,
+        "severity": "enforce",
+    });
+    HookOutput {
+        exit_code: 0,
+        stdout: Some(v.to_string()),
+        stderr: None,
+    }
+}
+
+fn agy_stop_continue(reason: &str) -> HookOutput {
+    HookOutput {
+        exit_code: 0,
+        stdout: Some(json!({"decision": "continue", "reason": reason}).to_string()),
+        stderr: None,
+    }
+}
+
+fn emit_deny(reason: &str, flavour: Flavour, ask: bool, gate_id: Option<&str>) -> HookOutput {
     match flavour {
         Flavour::Exit2Ask if ask => HookOutput {
             exit_code: 0,
@@ -401,6 +478,8 @@ fn emit_deny(reason: &str, flavour: Flavour, ask: bool) -> HookOutput {
             stdout: Some(json!({"decision": "deny", "reason": reason}).to_string()),
             stderr: Some(reason.to_string()),
         },
+        Flavour::FoundryV1 => foundry_v1_block(reason, gate_id),
+        Flavour::AgyStop => agy_stop_continue(reason),
         Flavour::Claude => {
             let v = json!({
                 "hookSpecificOutput": {
@@ -418,11 +497,43 @@ fn emit_deny(reason: &str, flavour: Flavour, ask: bool) -> HookOutput {
     }
 }
 
+/// Return `true` if `raw_stdin` parses as a JSON object whose event field resolves to [`HookEvent::Stop`].
+pub fn payload_is_stop_event(raw_stdin: &str) -> bool {
+    let trimmed = raw_stdin.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    let data = Value::Object(map);
+    first_truthy(&data, &["hook_event_name", "hookEventName", "event"])
+        .map(value_to_string)
+        .is_some_and(|ev| HookEvent::parse(&ev) == HookEvent::Stop)
+}
+
 /// Parse raw stdin text and evaluate it with `evaluator`, failing open on invalid JSON or panics.
 pub fn process_stdin<F>(
     raw_stdin: &str,
     flavour: Flavour,
     hint_only: bool,
+    evaluator: F,
+) -> HookOutput
+where
+    F: FnOnce(&HookRequest) -> Decision + std::panic::UnwindSafe,
+{
+    process_stdin_with_event(raw_stdin, flavour, hint_only, None, evaluator)
+}
+
+/// Parse raw stdin text with an optional default `--event` override and evaluate it with `evaluator`.
+///
+/// When `event_override` is non-empty and the JSON payload omits all of
+/// `hook_event_name`, `hookEventName`, and `event`, it is injected as `hook_event_name`.
+pub fn process_stdin_with_event<F>(
+    raw_stdin: &str,
+    flavour: Flavour,
+    hint_only: bool,
+    event_override: Option<&str>,
     evaluator: F,
 ) -> HookOutput
 where
@@ -435,9 +546,17 @@ where
     if trimmed.is_empty() {
         return HookOutput::allow();
     }
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) else {
+    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(trimmed) else {
         return HookOutput::allow();
     };
+    if let Some(ev) = event_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let has_event = ["hook_event_name", "hookEventName", "event"]
+            .iter()
+            .any(|k| map.get(*k).is_some_and(is_truthy));
+        if !has_event {
+            map.insert("hook_event_name".into(), Value::String(ev.to_string()));
+        }
+    }
     let request = parse_request(Value::Object(map), hint_only);
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let decision = evaluator(&request);
@@ -561,5 +680,146 @@ mod tests {
         assert_eq!(parsed.version, Some(1));
         // Unknown fields must be rejected (`#[serde(deny_unknown_fields)]`).
         assert!(toml::from_str::<GuardConfig>("version = 1\nunknown_key = true\n").is_err());
+    }
+
+    #[test]
+    fn test_event_aliases_and_pre_invocation() {
+        assert_eq!(HookEvent::parse("Stop"), HookEvent::Stop);
+        assert_eq!(HookEvent::parse("AfterAgent"), HookEvent::Stop);
+        assert_eq!(HookEvent::parse("after_agent_response"), HookEvent::Stop);
+        assert_eq!(HookEvent::parse("turn.end"), HookEvent::Stop);
+        assert_eq!(HookEvent::parse("PreInvocation"), HookEvent::PreInvocation);
+        assert_eq!(HookEvent::parse("pre_invocation"), HookEvent::PreInvocation);
+    }
+
+    #[test]
+    fn test_stop_hook_flavours_and_block_stop_formatting() {
+        assert_eq!(Flavour::from_str("foundry-v1").unwrap(), Flavour::FoundryV1);
+        assert_eq!(
+            Flavour::from_str("stop-hook-v1").unwrap(),
+            Flavour::FoundryV1
+        );
+        assert_eq!(Flavour::from_str("agy-stop").unwrap(), Flavour::AgyStop);
+
+        let req = parse_request(
+            json!({
+                "hook_event_name": "Stop",
+                "last_assistant_message": "untrusted stdout"
+            }),
+            false,
+        );
+
+        // foundry-v1 Allow
+        let out = format_output(&req, Flavour::FoundryV1, &Decision::Allow);
+        assert_eq!(out.exit_code, 0);
+        let v: Value = serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "schemaVersion": "agent-foundry.stop-hook.v1",
+                "decision": "allow",
+                "gateId": null,
+                "reason": null,
+                "severity": "enforce"
+            })
+        );
+
+        // foundry-v1 BlockStop with explicit gate_id
+        let block_with_gate = Decision::BlockStop {
+            reason: "verification missing".into(),
+            gate_id: Some("gate-verify".into()),
+        };
+        let out = format_output(&req, Flavour::FoundryV1, &block_with_gate);
+        assert_eq!(out.exit_code, 0);
+        let v: Value = serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "schemaVersion": "agent-foundry.stop-hook.v1",
+                "decision": "block",
+                "gateId": "gate-verify",
+                "reason": "verification missing",
+                "severity": "enforce"
+            })
+        );
+
+        // foundry-v1 BlockStop default gate_id
+        let block_default = Decision::BlockStop {
+            reason: "tests not run".into(),
+            gate_id: None,
+        };
+        let out = format_output(&req, Flavour::FoundryV1, &block_default);
+        let v: Value = serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();
+        assert_eq!(v["gateId"], "agent-guard");
+
+        // agy-stop Allow -> empty stdout
+        let out = format_output(&req, Flavour::AgyStop, &Decision::Allow);
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, None);
+
+        // agy-stop BlockStop -> continue JSON
+        let out = format_output(&req, Flavour::AgyStop, &block_with_gate);
+        assert_eq!(out.exit_code, 0);
+        let v: Value = serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            v,
+            json!({"decision": "continue", "reason": "verification missing"})
+        );
+
+        // claude BlockStop -> {"decision":"block","reason":...}
+        let out = format_output(&req, Flavour::Claude, &block_with_gate);
+        assert_eq!(out.exit_code, 0);
+        let v: Value = serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            v,
+            json!({"decision": "block", "reason": "verification missing"})
+        );
+
+        // exit2 / exit2ask BlockStop -> exit 2 with reason on stderr
+        for fl in [Flavour::Exit2, Flavour::Exit2Ask] {
+            let out = format_output(&req, fl, &block_with_gate);
+            assert_eq!(out.exit_code, 2);
+            assert_eq!(out.stderr.as_deref(), Some("verification missing"));
+        }
+
+        // decision BlockStop -> {"decision":"deny","reason":...}
+        let out = format_output(&req, Flavour::Decision, &block_with_gate);
+        assert_eq!(out.exit_code, 0);
+        let v: Value = serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            v,
+            json!({"decision": "deny", "reason": "verification missing"})
+        );
+    }
+
+    #[test]
+    fn test_process_stdin_with_event_injection_and_non_override() {
+        let seen = std::sync::Mutex::new(String::new());
+        let out = process_stdin_with_event(
+            r#"{"last_assistant_message":"done"}"#,
+            Flavour::FoundryV1,
+            false,
+            Some("Stop"),
+            |req| {
+                *seen.lock().unwrap() = format!("{:?}", req.event);
+                Decision::Allow
+            },
+        );
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(seen.lock().unwrap().as_str(), "Stop");
+
+        // Existing non-empty event field must not be overridden by --event.
+        let seen2 = std::sync::Mutex::new(String::new());
+        let _ = process_stdin_with_event(
+            r#"{"hook_event_name":"PreToolUse","tool_name":"Bash"}"#,
+            Flavour::Claude,
+            false,
+            Some("Stop"),
+            |req| {
+                *seen2.lock().unwrap() = format!("{:?}", req.event);
+                Decision::Allow
+            },
+        );
+        assert_eq!(seen2.lock().unwrap().as_str(), "PreToolUse");
     }
 }

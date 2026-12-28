@@ -710,3 +710,268 @@ timeout_ms = 5000
         "plugin must not be spawned when an earlier rule already denied"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn test_plugin_raw_payload_and_pre_invocation_and_stop_aliases() {
+    let tmp = TempDir::new("raw_events");
+    let capture = tmp.path().join("captured.json");
+    let script = write_executable(
+        tmp.path(),
+        "capture.sh",
+        &format!(
+            "#!/bin/sh\ncat > '{}'\nprintf '{{\"decision\":\"allow\"}}\\n'\n",
+            capture.display()
+        ),
+    );
+
+    let eng = Engine::from_toml(&format!(
+        r#"
+[[plugins]]
+id = "lifecycle"
+command = "{}"
+events = ["Stop", "PreInvocation"]
+"#,
+        script.display()
+    ))
+    .unwrap();
+
+    // AfterAgent alias matches Stop and delivers `raw` fields.
+    let dec = eval_req(
+        &eng,
+        json!({
+            "hook_event_name": "AfterAgent",
+            "last_assistant_message": "done with task",
+            "transcript_path": "/workspace/transcript.jsonl",
+            "conversationId": "conv-123"
+        }),
+    );
+    assert_eq!(dec, Decision::Allow);
+    let captured: Value = serde_json::from_str(&fs::read_to_string(&capture).unwrap()).unwrap();
+    assert_eq!(captured["event"], "Stop");
+    assert_eq!(captured["raw"]["last_assistant_message"], "done with task");
+    assert_eq!(
+        captured["raw"]["transcript_path"],
+        "/workspace/transcript.jsonl"
+    );
+    assert_eq!(captured["raw"]["conversationId"], "conv-123");
+
+    // PreInvocation event matches and reports canonical event name.
+    let dec2 = eval_req(
+        &eng,
+        json!({
+            "hook_event_name": "PreInvocation",
+            "source": "cli"
+        }),
+    );
+    assert_eq!(dec2, Decision::Allow);
+    let captured2: Value = serde_json::from_str(&fs::read_to_string(&capture).unwrap()).unwrap();
+    assert_eq!(captured2["event"], "PreInvocation");
+    assert_eq!(captured2["raw"]["source"], "cli");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_plugin_block_stop_rewrite_validation_and_precedence() {
+    let tmp = TempDir::new("block_stop_rewrite");
+    let script = write_executable(
+        tmp.path(),
+        "ext.sh",
+        r#"#!/bin/sh
+mode="$1"
+cat >/dev/null
+case "$mode" in
+  block_stop)
+    printf '{"decision":"block_stop","gate_id":"verify-gate","reason":"missing verification"}\n'
+    ;;
+  block_stop_missing_reason)
+    printf '{"decision":"block_stop","gate_id":"verify-gate"}\n'
+    ;;
+  block_stop_bad_gate_ctrl)
+    printf '{"decision":"block_stop","gate_id":"bad\\tgate","reason":"nope"}\n'
+    ;;
+  block_stop_long_gate)
+    gid=$(printf 'g%.0s' $(seq 1 130))
+    printf '{"decision":"block_stop","gate_id":"%s","reason":"nope"}\n' "$gid"
+    ;;
+  rewrite)
+    printf '{"decision":"rewrite","updated_input":{"command":"git status"},"reason":"sanitised"}\n'
+    ;;
+  rewrite_non_object)
+    printf '{"decision":"rewrite","updated_input":"not-an-object","reason":"bad"}\n'
+    ;;
+  ask)
+    printf '{"decision":"ask","reason":"needs approval"}\n'
+    ;;
+  context)
+    printf '{"decision":"context","context":"advisory"}\n'
+    ;;
+  deny)
+    printf '{"decision":"deny","reason":"hard deny"}\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+    );
+    let sp = script.to_str().unwrap();
+    let req = json!({
+        "hook_event_name": "Stop",
+        "tool_name": "Bash",
+        "tool_input": {"command": "echo hi"},
+        "cwd": "/workspace"
+    });
+
+    // Valid block_stop
+    let eng = Engine::from_toml(&format!(
+        "[[plugins]]\nid = \"p\"\ncommand = \"{sp}\"\nargs = [\"block_stop\"]\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        eval_req(&eng, req.clone()),
+        Decision::BlockStop {
+            reason: "missing verification".into(),
+            gate_id: Some("verify-gate".into()),
+        }
+    );
+
+    // Invalid block_stop & rewrite fail closed via on_error.
+    for (mode, needle) in [
+        ("block_stop_missing_reason", "non-empty reason"),
+        ("block_stop_bad_gate_ctrl", "control characters"),
+        ("block_stop_long_gate", "128 characters"),
+        ("rewrite_non_object", "JSON object"),
+    ] {
+        let eng_err = Engine::from_toml(&format!(
+            "[[plugins]]\nid = \"p\"\ncommand = \"{sp}\"\nargs = [\"{mode}\"]\non_error = \"deny\"\n"
+        ))
+        .unwrap();
+        match eval_req(&eng_err, req.clone()) {
+            Decision::Deny { reason } => {
+                assert!(reason.contains(needle), "mode={mode} reason={reason}");
+            }
+            other => panic!("expected Deny for {mode}, got {other:?}"),
+        }
+    }
+
+    // Valid rewrite
+    let eng_rw = Engine::from_toml(&format!(
+        "[[plugins]]\nid = \"p\"\ncommand = \"{sp}\"\nargs = [\"rewrite\"]\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        eval_req(&eng_rw, req.clone()),
+        Decision::Rewrite {
+            updated_input: json!({"command": "git status"}),
+            reason: "sanitised".into(),
+        }
+    );
+
+    // Precedence: deny > block_stop > ask > rewrite > context > allow
+    let eng_deny_wins = Engine::from_toml(&format!(
+        r#"
+[[plugins]]
+id = "p-ctx"
+command = "{sp}"
+args = ["context"]
+[[plugins]]
+id = "p-rw"
+command = "{sp}"
+args = ["rewrite"]
+[[plugins]]
+id = "p-ask"
+command = "{sp}"
+args = ["ask"]
+[[plugins]]
+id = "p-bs"
+command = "{sp}"
+args = ["block_stop"]
+[[plugins]]
+id = "p-deny"
+command = "{sp}"
+args = ["deny"]
+"#
+    ))
+    .unwrap();
+    assert_eq!(
+        eval_req(&eng_deny_wins, req.clone()),
+        Decision::Deny {
+            reason: "hard deny".into()
+        }
+    );
+
+    let eng_bs_wins = Engine::from_toml(&format!(
+        r#"
+[[plugins]]
+id = "p-ctx"
+command = "{sp}"
+args = ["context"]
+[[plugins]]
+id = "p-rw"
+command = "{sp}"
+args = ["rewrite"]
+[[plugins]]
+id = "p-ask"
+command = "{sp}"
+args = ["ask"]
+[[plugins]]
+id = "p-bs"
+command = "{sp}"
+args = ["block_stop"]
+"#
+    ))
+    .unwrap();
+    assert_eq!(
+        eval_req(&eng_bs_wins, req.clone()),
+        Decision::BlockStop {
+            reason: "missing verification".into(),
+            gate_id: Some("verify-gate".into()),
+        }
+    );
+
+    let eng_ask_wins = Engine::from_toml(&format!(
+        r#"
+[[plugins]]
+id = "p-ctx"
+command = "{sp}"
+args = ["context"]
+[[plugins]]
+id = "p-rw"
+command = "{sp}"
+args = ["rewrite"]
+[[plugins]]
+id = "p-ask"
+command = "{sp}"
+args = ["ask"]
+"#
+    ))
+    .unwrap();
+    assert_eq!(
+        eval_req(&eng_ask_wins, req.clone()),
+        Decision::Ask {
+            reason: "needs approval".into()
+        }
+    );
+
+    let eng_rw_wins = Engine::from_toml(&format!(
+        r#"
+[[plugins]]
+id = "p-ctx"
+command = "{sp}"
+args = ["context"]
+[[plugins]]
+id = "p-rw"
+command = "{sp}"
+args = ["rewrite"]
+"#
+    ))
+    .unwrap();
+    assert_eq!(
+        eval_req(&eng_rw_wins, req),
+        Decision::Rewrite {
+            updated_input: json!({"command": "git status"}),
+            reason: "sanitised".into(),
+        }
+    );
+}
