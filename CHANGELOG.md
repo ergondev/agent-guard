@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Structured, secret-free JSONL decision/audit event sink (`agent-guard.decision-event.v1`) configurable via `[audit]`, `$AGENT_GUARD_AUDIT_LOG`, or `--audit-log <PATH>`, with symlink/non-regular-file rejection and fail-open audit write handling.
+- JSON Schema Draft 2020-12 contracts in `docs/schemas/agent-guard-decision-event-v1.schema.json` and `docs/schemas/agent-guard-plugin-v1.schema.json`.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

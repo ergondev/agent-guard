@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ergondev.org/schemas/agent-guard-decision-event-v1.schema.json",
+  "title": "agent-guard.decision-event.v1",
+  "description": "Structured, secret-free hook decision and audit event emitted by agent-guard (JSONL). Records the engine policy decision before flavour-specific wire formatting.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "timestamp_ms",
+    "event",
+    "decision",
+    "source",
+    "unparseable",
+    "flavour",
+    "duration_ms"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "agent-guard.decision-event.v1"
+    },
+    "timestamp_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Unix epoch timestamp in milliseconds."
+    },
+    "event": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Normalised hook lifecycle event name (e.g. PreToolUse, PostToolUse, Stop)."
+    },
+    "tool": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Tool name associated with the hook call, when present."
+    },
+    "decision": {
+      "type": "string",
+      "enum": ["allow", "deny", "ask", "context", "rewrite", "block_stop"],
+      "description": "Policy engine decision prior to flavour-specific wire formatting."
+    },
+    "source": {
+      "type": "string",
+      "enum": [
+        "default",
+        "fast_allow",
+        "unparseable",
+        "builtin",
+        "rule",
+        "plugin"
+      ]
+    },
+    "guard": {
+      "type": "string",
+      "enum": ["secret_read", "protected_paths", "git_commit_trailers"]
+    },
+    "rule_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "plugin_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "gate_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:/-]+$"
+    },
+    "reason": {
+      "type": "string",
+      "maxLength": 512,
+      "description": "Single-line, bounded static or rule-configured reason summary (never raw commands, tool inputs, parser detail, or plugin output)."
+    },
+    "unparseable": {
+      "type": "boolean"
+    },
+    "flavour": {
+      "type": "string",
+      "enum": ["claude", "decision", "exit2", "exit2ask", "foundry-v1", "agy-stop"]
+    },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

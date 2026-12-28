@@ -228,6 +228,15 @@ struct PluginCommandPayload<'a> {
 /// Maximum allowed character length for a plugin-supplied `gate_id`.
 pub const MAX_GATE_ID_LEN: usize = 128;
 
+/// Validate a `gate_id` against the strict schema contract (`^[A-Za-z0-9._:/-]{1,128}$`).
+pub fn is_valid_gate_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= MAX_GATE_ID_LEN
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+}
+
 /// Versioned stdin JSON payload delivered to external policy plugins.
 #[derive(Debug, Serialize)]
 struct PluginRequestPayload<'a> {
@@ -686,6 +695,12 @@ pub fn evaluate_plugin_with_deadline_opts(
             if raw.chars().count() > MAX_GATE_ID_LEN {
                 return fail(format!(
                     "plugin '{}' returned gate_id exceeding {MAX_GATE_ID_LEN} characters",
+                    plugin.id
+                ));
+            }
+            if !is_valid_gate_id(&raw) {
+                return fail(format!(
+                    "plugin '{}' returned invalid gate_id (allowed: ASCII letters, digits, '.', '_', ':', '/', '-')",
                     plugin.id
                 ));
             }

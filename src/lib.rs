@@ -3,6 +3,7 @@
 //! hardened shell command parser, regex helpers, pure-Rust path utilities,
 //! hook generator, provider installer, and JSON fixture replay runner.
 
+pub mod audit;
 pub mod config;
 pub mod engine;
 pub mod guards;

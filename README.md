@@ -11,6 +11,7 @@ A fast, fail-closed policy-enforcement hook engine for coding agents.
 - **External subprocess plugins**: Delegate stateful or custom policy checks to external executables over a versioned JSON stdin/stdout protocol with hard deadlines and Unix process-group cleanup.
 - **Built-in guards**: Protect against reading secret files (`secret_read`), writing to protected paths (`protected_paths`), and committing forbidden trailers (`git_commit_trailers`).
 - **Multi-provider hook generation and installation**: Generate and safely install hook configurations from a single manifest (with optional `--manifest-overlay` merging) for Claude Code, Codex CLI, Gemini CLI, Antigravity CLI, Grok CLI, Kimi CLI, Crush, OpenCode, and Pi.
+- **Structured decision/audit logging**: Optionally append secret-free `agent-guard.decision-event.v1` JSONL records via `--audit-log`, `$AGENT_GUARD_AUDIT_LOG`, or `[audit]` config without recording raw tool inputs or secrets.
 - **Offline validation and replay testing**: Validate policy files with `agent-guard check` and verify behaviour against JSON fixtures with `agent-guard test`.
 
 ## Installation
@@ -136,6 +137,20 @@ fast_allow_commands = ["git status", "git diff", "git log", "pwd"]
 Built-in guards merge monotonically (union of patterns and strictest action wins). Lower-trust repo-local configs cannot disable built-in guards, weaken `on_unparseable`, add `fast_allow` entries, or define `[[plugins]]`. Matched rules across all layers follow `deny > ask > allow` precedence (trusted `fast_allow` entries skip declarative `[[rules]]` while built-in guards and matching plugins still run).
 
 For full details on layered policy packs, external subprocess plugins (`[[plugins]]`), and manifest overlays (`--manifest-overlay`), see the [Thin-Overlay Architecture Guide](docs/thin-overlay.md).
+
+### Structured Decision and Audit Events (`[audit]`)
+
+Enable optional, secret-free JSONL decision logging (`agent-guard.decision-event.v1`) via `[audit]` in a trusted policy file, `$AGENT_GUARD_AUDIT_LOG`, or `--audit-log <PATH>`:
+
+```toml
+[audit]
+path = "~/.local/state/agent-guard/decisions.jsonl"
+include_allow = false # omit allow decisions; default is true
+```
+
+Audit events record decision metadata (`schema_version`, `timestamp_ms`, `event`, `tool`, `decision`, `source`, `guard`, `rule_id`, `plugin_id`, `gate_id`, `reason`, `unparseable`, `flavour`, `duration_ms`) — capturing the engine policy decision prior to flavour-specific wire formatting — and never include raw shell commands, tool inputs, parser details, built-in path details, or plugin stdout/stderr text. Repo-local `.agent-guard.toml` files cannot define `[audit]`. Symlink targets, symlinked ancestor directories, hard links, and non-regular files are rejected; newly created directories and log files use `0700`/`0600` permissions on Unix; and audit write failures (as well as invalid `$AGENT_GUARD_AUDIT_LOG` values) fail open after flushing the hook decision so logging issues never disrupt hook enforcement.
+
+JSON Schema Draft 2020-12 definitions live in [`docs/schemas/agent-guard-decision-event-v1.schema.json`](docs/schemas/agent-guard-decision-event-v1.schema.json) and [`docs/schemas/agent-guard-plugin-v1.schema.json`](docs/schemas/agent-guard-plugin-v1.schema.json).
 
 ### Built-in Guards (`[builtins]`)
 

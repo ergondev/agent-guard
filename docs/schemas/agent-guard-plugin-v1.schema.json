@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ergondev.org/schemas/agent-guard-plugin-v1.schema.json",
+  "title": "agent-guard.plugin.v1",
+  "description": "Wire protocol v1 for external subprocess policy plugins invoked by agent-guard.",
+  "oneOf": [
+    { "$ref": "#/$defs/request" },
+    { "$ref": "#/$defs/response" }
+  ],
+  "$defs": {
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol_version",
+        "event",
+        "tool",
+        "input",
+        "cwd",
+        "commands",
+        "unparseable",
+        "raw"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": 1
+        },
+        "event": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Normalised hook event name (e.g. PreToolUse, PostToolUse, PostToolUseFailure, SessionStart, PreInvocation, Stop, or lowercased custom event)."
+        },
+        "tool": {
+          "type": "string"
+        },
+        "input": {
+          "type": "object"
+        },
+        "cwd": {
+          "type": ["string", "null"]
+        },
+        "commands": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["argv", "cwd", "raw", "redirections"],
+            "properties": {
+              "argv": {
+                "type": "array",
+                "items": { "type": "string" }
+              },
+              "cwd": { "type": ["string", "null"] },
+              "raw": { "type": "string" },
+              "redirections": {
+                "type": "array",
+                "items": { "type": "object" }
+              }
+            }
+          }
+        },
+        "unparseable": {
+          "type": "boolean"
+        },
+        "raw": {
+          "type": "object"
+        }
+      }
+    },
+    "response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decision"],
+      "properties": {
+        "decision": {
+          "type": "string",
+          "enum": ["allow", "deny", "ask", "context", "rewrite", "block_stop"]
+        },
+        "reason": {
+          "type": ["string", "null"]
+        },
+        "context": {
+          "type": ["string", "null"]
+        },
+        "gate_id": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._:/-]+$"
+        },
+        "updated_input": {
+          "type": ["object", "null"]
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "decision": { "const": "block_stop" } } },
+          "then": {
+            "required": ["reason"],
+            "properties": {
+              "reason": { "type": "string", "pattern": "\\S" },
+              "updated_input": { "type": "null" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "decision": { "const": "rewrite" } } },
+          "then": {
+            "required": ["updated_input"],
+            "properties": {
+              "updated_input": { "type": "object" },
+              "gate_id": { "type": "null" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "decision": { "enum": ["allow", "deny", "ask", "context"] }
+            }
+          },
+          "then": {
+            "properties": {
+              "gate_id": { "type": "null" },
+              "updated_input": { "type": "null" }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

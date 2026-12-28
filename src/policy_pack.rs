@@ -20,9 +20,9 @@
 //!   regardless of layer order, with `priority` breaking ties within the same action class.
 
 use crate::config::{
-    CompiledBuiltins, CompiledConfig, CompiledDefaults, CompiledGitCommitTrailers, CompiledGlob,
-    CompiledProtectedPaths, CompiledRule, CompiledSecretRead, GuardAction, LayerKind, LayerSummary,
-    RuleConfig, UnparseableAction, compile_rule, default_secret_read_patterns,
+    AuditConfig, CompiledBuiltins, CompiledConfig, CompiledDefaults, CompiledGitCommitTrailers,
+    CompiledGlob, CompiledProtectedPaths, CompiledRule, CompiledSecretRead, GuardAction, LayerKind,
+    LayerSummary, RuleConfig, UnparseableAction, compile_rule, default_secret_read_patterns,
 };
 use crate::path;
 use crate::plugin::{CompiledPlugin, MAX_PLUGINS, PluginConfig, compile_plugin};
@@ -68,11 +68,22 @@ struct RawLayerConfig {
     #[serde(default)]
     defaults: Option<RawDefaultsConfig>,
     #[serde(default)]
+    audit: Option<RawAuditConfig>,
+    #[serde(default)]
     builtins: Option<RawBuiltinsConfig>,
     #[serde(default)]
     rules: Vec<RuleConfig>,
     #[serde(default)]
     plugins: Option<Vec<PluginConfig>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAuditConfig {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    include_allow: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -187,6 +198,8 @@ struct MergeState {
     fast_allow_commands: Vec<Vec<String>>,
     seen_fast_allow_commands: HashSet<Vec<String>>,
     load_repo_config: bool,
+    audit_path: Option<String>,
+    audit_include_allow: Option<bool>,
 
     secret_enabled: bool,
     secret_patterns: Vec<CompiledGlob>,
@@ -439,6 +452,26 @@ impl MergeState {
             }
         }
 
+        // 1b. Merge [audit] (forbidden in repo-local configs).
+        if let Some(raw_audit) = raw.audit {
+            if is_repo_local {
+                return Err(format!(
+                    "repo-local config '{}' must not define [audit]",
+                    layer_path.display()
+                ));
+            }
+            if let Some(raw_path) = raw_audit.path {
+                let validated =
+                    crate::audit::validate_audit_path(Path::new(&raw_path)).map_err(|e| {
+                        format!("invalid [audit] config in '{}': {e}", layer_path.display())
+                    })?;
+                self.audit_path = Some(validated.to_string_lossy().into_owned());
+            }
+            if let Some(include_allow) = raw_audit.include_allow {
+                self.audit_include_allow = Some(include_allow);
+            }
+        }
+
         // 2. Merge [builtins] monotonically (union of patterns/paths/regexes, strictest action).
         if let Some(builtins) = raw.builtins {
             if let Some(sr) = builtins.secret_read {
@@ -539,6 +572,10 @@ impl MergeState {
                 fast_allow_tools: self.fast_allow_tools,
                 fast_allow_commands: self.fast_allow_commands,
                 load_repo_config: self.load_repo_config,
+            },
+            audit: AuditConfig {
+                path: self.audit_path,
+                include_allow: self.audit_include_allow.unwrap_or(true),
             },
             builtins: CompiledBuiltins {
                 secret_read: CompiledSecretRead {
