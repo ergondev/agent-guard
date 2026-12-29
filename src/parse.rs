@@ -63,6 +63,7 @@ pub struct ParsedCommand {
     pub assigns: BTreeMap<String, String>,
     pub cwd: Option<Arc<str>>,
     pub env: Env,
+    pub allow_process_env: bool,
 }
 
 /// Alias for [`ParsedCommand`].
@@ -125,10 +126,11 @@ struct ParseBudget {
     env_snapshot_bytes: usize,
     max_env_snapshot_bytes: usize,
     empty_env: Env,
+    allow_process_env: bool,
 }
 
 impl ParseBudget {
-    fn new() -> Self {
+    fn with_process_env(allow_process_env: bool) -> Self {
         Self {
             commands: 0,
             max_commands: MAX_PARSE_COMMANDS,
@@ -137,6 +139,7 @@ impl ParseBudget {
             env_snapshot_bytes: 0,
             max_env_snapshot_bytes: MAX_ENV_SNAPSHOT_BYTES,
             empty_env: Arc::new(EnvMap::new()),
+            allow_process_env,
         }
     }
 
@@ -1597,22 +1600,50 @@ enum VarExpandResult {
 /// Enforces [`MAX_VAR_EXPAND_BYTES`]: if expansion exceeds the limit, returns `None`.
 /// Also returns `None` if any referenced variable is unknown or dynamic command substitution remains.
 pub fn expand_path(p: Option<&str>, env: &Env) -> Option<String> {
-    match expand_path_with_limit(p, env, MAX_VAR_EXPAND_BYTES) {
+    expand_path_with_process_env(p, env, true)
+}
+
+/// Expand shell variables and `~` in `p`, optionally disabling fallback to the
+/// host process environment (`std::env::var` / `HOME`) for isolated dry-run callers.
+pub fn expand_path_with_process_env(
+    p: Option<&str>,
+    env: &Env,
+    allow_process_env: bool,
+) -> Option<String> {
+    match expand_path_with_limit(p, env, MAX_VAR_EXPAND_BYTES, allow_process_env) {
         VarExpandResult::Ok(s) => Some(s),
         VarExpandResult::Unknown | VarExpandResult::LimitExceeded => None,
     }
 }
 
-fn expand_path_with_limit(p: Option<&str>, env: &Env, max_bytes: usize) -> VarExpandResult {
+fn expand_path_with_limit(
+    p: Option<&str>,
+    env: &Env,
+    max_bytes: usize,
+    allow_process_env: bool,
+) -> VarExpandResult {
     let Some(raw) = p else {
         return VarExpandResult::Unknown;
     };
-    let expanded = match expand_vars_bounded_with_limit(raw, env, max_bytes) {
+    let expanded = match expand_vars_bounded_with_limit(raw, env, max_bytes, allow_process_env) {
         VarExpandResult::Ok(s) => s,
         other => return other,
     };
-    let with_home = if expanded.starts_with('~') {
-        path::expanduser(&expanded)
+    let with_home = if let Some(rest) = expanded.strip_prefix('~') {
+        if allow_process_env {
+            path::expanduser(&expanded)
+        } else if rest.is_empty() || rest.starts_with('/') {
+            let Some(home) = env
+                .get("HOME")
+                .and_then(|v| v.as_deref())
+                .filter(|h| !h.is_empty())
+            else {
+                return VarExpandResult::Unknown;
+            };
+            format!("{}{rest}", home.trim_end_matches('/'))
+        } else {
+            return VarExpandResult::Unknown;
+        }
     } else {
         expanded
     };
@@ -1627,14 +1658,19 @@ fn expand_path_with_limit(p: Option<&str>, env: &Env, max_bytes: usize) -> VarEx
 
 /// Expand `$VAR` and `${VAR}` references in `s`, enforcing [`MAX_VAR_EXPAND_BYTES`].
 /// Returns `None` if any referenced variable is unknown or if the expanded result exceeds the cap.
-fn expand_vars_bounded(s: &str, env: &Env) -> Option<String> {
-    match expand_vars_bounded_with_limit(s, env, MAX_VAR_EXPAND_BYTES) {
+fn expand_vars_bounded(s: &str, env: &Env, allow_process_env: bool) -> Option<String> {
+    match expand_vars_bounded_with_limit(s, env, MAX_VAR_EXPAND_BYTES, allow_process_env) {
         VarExpandResult::Ok(out) => Some(out),
         VarExpandResult::Unknown | VarExpandResult::LimitExceeded => None,
     }
 }
 
-fn expand_vars_bounded_with_limit(s: &str, env: &Env, max_bytes: usize) -> VarExpandResult {
+fn expand_vars_bounded_with_limit(
+    s: &str,
+    env: &Env,
+    max_bytes: usize,
+    allow_process_env: bool,
+) -> VarExpandResult {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len().min(max_bytes));
     let mut p = 0;
@@ -1648,7 +1684,7 @@ fn expand_vars_bounded_with_limit(s: &str, env: &Env, max_bytes: usize) -> VarEx
                 }
                 if end < bytes.len() && is_valid_ident(&s[start..end]) {
                     let name = &s[start..end];
-                    let Some(val) = lookup_var(name, env) else {
+                    let Some(val) = lookup_var(name, env, allow_process_env) else {
                         return VarExpandResult::Unknown;
                     };
                     if out.len().saturating_add(val.len()) > max_bytes {
@@ -1673,7 +1709,7 @@ fn expand_vars_bounded_with_limit(s: &str, env: &Env, max_bytes: usize) -> VarEx
                     end += 1;
                 }
                 let name = &s[start..end];
-                let Some(val) = lookup_var(name, env) else {
+                let Some(val) = lookup_var(name, env, allow_process_env) else {
                     return VarExpandResult::Unknown;
                 };
                 if out.len().saturating_add(val.len()) > max_bytes {
@@ -1697,10 +1733,11 @@ fn expand_vars_bounded_with_limit(s: &str, env: &Env, max_bytes: usize) -> VarEx
     VarExpandResult::Ok(out)
 }
 
-fn lookup_var(name: &str, env: &Env) -> Option<String> {
+fn lookup_var(name: &str, env: &Env, allow_process_env: bool) -> Option<String> {
     match env.get(name) {
         Some(v) => v.clone(),
-        None => std::env::var(name).ok(),
+        None if allow_process_env => std::env::var(name).ok(),
+        None => None,
     }
 }
 
@@ -1728,8 +1765,14 @@ fn split_assignment(word: &str) -> Option<(&str, &str, bool)> {
     }
 }
 
-fn eval_assignment_value(name: &str, val: &str, is_append: bool, env: &Env) -> Option<String> {
-    let expanded = expand_vars_bounded(val, env)?;
+fn eval_assignment_value(
+    name: &str,
+    val: &str,
+    is_append: bool,
+    env: &Env,
+    allow_process_env: bool,
+) -> Option<String> {
+    let expanded = expand_vars_bounded(val, env, allow_process_env)?;
     if !is_append {
         return Some(expanded);
     }
@@ -1745,7 +1788,7 @@ fn eval_assignment_value(name: &str, val: &str, is_append: bool, env: &Env) -> O
             }
         }
         Some(None) => None,
-        None => match std::env::var(name) {
+        None if allow_process_env => match std::env::var(name) {
             Ok(prev) => {
                 if prev.len().saturating_add(expanded.len()) > MAX_VAR_EXPAND_BYTES {
                     None
@@ -1758,6 +1801,7 @@ fn eval_assignment_value(name: &str, val: &str, is_append: bool, env: &Env) -> O
             }
             Err(_) => Some(expanded),
         },
+        None => Some(expanded),
     }
 }
 
@@ -1767,7 +1811,7 @@ pub fn parse_commands(
     initial_cwd: Option<&str>,
     initial_env: Option<Env>,
 ) -> ParseResult {
-    let (res, _, _) = parse_commands_with_env(script, initial_cwd, initial_env);
+    let (res, _, _) = parse_commands_with_env_fallback(script, initial_cwd, initial_env, true);
     res
 }
 
@@ -1780,11 +1824,33 @@ pub fn parse_shell_command(
     parse_commands(script, initial_cwd, initial_env)
 }
 
+/// Parse a shell script while controlling whether undefined variables and `~`
+/// may fall back to the host process environment (`std::env::var` / `HOME`).
+pub fn parse_shell_command_with_env_fallback(
+    script: &str,
+    initial_cwd: Option<&str>,
+    initial_env: Option<Env>,
+    allow_process_env: bool,
+) -> ParseResult {
+    let (res, _, _) =
+        parse_commands_with_env_fallback(script, initial_cwd, initial_env, allow_process_env);
+    res
+}
+
 /// Parse a shell script and also return the final tracked environment and working directory.
 pub fn parse_commands_with_env(
     script: &str,
     initial_cwd: Option<&str>,
     initial_env: Option<Env>,
+) -> (ParseResult, Env, Option<Arc<str>>) {
+    parse_commands_with_env_fallback(script, initial_cwd, initial_env, true)
+}
+
+fn parse_commands_with_env_fallback(
+    script: &str,
+    initial_cwd: Option<&str>,
+    initial_env: Option<Env>,
+    allow_process_env: bool,
 ) -> (ParseResult, Env, Option<Arc<str>>) {
     let mut env = initial_env.unwrap_or_else(|| Arc::new(EnvMap::new()));
     let mut result = ParseResult::new();
@@ -1806,7 +1872,7 @@ pub fn parse_commands_with_env(
         None => None,
     };
     let mut dir_stack: Vec<Option<Arc<str>>> = Vec::new();
-    let mut budget = ParseBudget::new();
+    let mut budget = ParseBudget::with_process_env(allow_process_env);
     parse_script_into(
         script,
         &mut cwd,
@@ -1970,8 +2036,12 @@ fn parse_script_into(
             Token::Redirect(RedirectOp::NeedsWord(kind)) => {
                 // Consume the redirect target word (if present), recording it and inspecting its substitutions.
                 if let Some(Token::Word(target)) = tokens.get(i + 1) {
-                    let expanded = expand_path(Some(&target.unquoted), env)
-                        .unwrap_or_else(|| target.unquoted.clone());
+                    let expanded = expand_path_with_process_env(
+                        Some(&target.unquoted),
+                        env,
+                        budget.allow_process_env,
+                    )
+                    .unwrap_or_else(|| target.unquoted.clone());
                     result.redirects.push(ParsedRedirect {
                         kind: *kind,
                         target: expanded,
@@ -2312,7 +2382,8 @@ fn process_simple_cmd(
             if !record_prefix_assign(&mut assigns, &mut assign_bytes, name, val, result) {
                 return;
             }
-            let expanded = eval_assignment_value(name, val, is_append, env);
+            let expanded =
+                eval_assignment_value(name, val, is_append, env, budget.allow_process_env);
             assign_vals.push((name.to_string(), expanded));
             seg_items.remove(0);
         } else {
@@ -2357,7 +2428,8 @@ fn process_simple_cmd(
                 continue;
             }
             if let Some((name, val, is_append)) = split_assignment(arg) {
-                let expanded = eval_assignment_value(name, val, is_append, &cmd_env);
+                let expanded =
+                    eval_assignment_value(name, val, is_append, &cmd_env, budget.allow_process_env);
                 if !env_set(env, name.to_string(), expanded, result, budget) {
                     return;
                 }
@@ -2372,6 +2444,7 @@ fn process_simple_cmd(
                 assigns,
                 cwd: cwd.clone(),
                 env: Arc::clone(env),
+                allow_process_env: budget.allow_process_env,
             },
         );
         return;
@@ -2392,6 +2465,7 @@ fn process_simple_cmd(
                 assigns,
                 cwd: cwd.clone(),
                 env: Arc::clone(env),
+                allow_process_env: budget.allow_process_env,
             },
         );
         return;
@@ -2403,7 +2477,14 @@ fn process_simple_cmd(
             .iter()
             .map(|(s, _)| s.clone())
             .collect();
-        update_cwd(&dir_seg, cwd, &cmd_env, dir_stack, result);
+        update_cwd(
+            &dir_seg,
+            cwd,
+            &cmd_env,
+            dir_stack,
+            result,
+            budget.allow_process_env,
+        );
         if result.unparseable {
             return;
         }
@@ -2415,6 +2496,7 @@ fn process_simple_cmd(
                 assigns,
                 cwd: cwd.clone(),
                 env: cmd_env,
+                allow_process_env: budget.allow_process_env,
             },
         );
         return;
@@ -2446,7 +2528,14 @@ fn process_simple_cmd(
     // Re-check `cd` / `pushd` / `popd` if revealed after unwrapping (e.g., `command -p cd /x`).
     if matches!(seg_items[0].0.as_str(), "cd" | "pushd" | "popd") {
         let seg: Vec<String> = seg_items.into_iter().map(|(s, _)| s).collect();
-        update_cwd(&seg, cwd, &cmd_env, dir_stack, result);
+        update_cwd(
+            &seg,
+            cwd,
+            &cmd_env,
+            dir_stack,
+            result,
+            budget.allow_process_env,
+        );
         if result.unparseable {
             return;
         }
@@ -2458,6 +2547,7 @@ fn process_simple_cmd(
                 assigns,
                 cwd: cwd.clone(),
                 env: cmd_env,
+                allow_process_env: budget.allow_process_env,
             },
         );
         return;
@@ -2558,6 +2648,7 @@ fn process_simple_cmd(
                 assigns,
                 cwd: cmd_cwd,
                 env: cmd_env,
+                allow_process_env: budget.allow_process_env,
             },
         );
         return;
@@ -2602,6 +2693,7 @@ fn process_simple_cmd(
             assigns,
             cwd: cmd_cwd,
             env: cmd_env,
+            allow_process_env: budget.allow_process_env,
         },
     );
 }
@@ -2685,8 +2777,9 @@ fn set_cwd_from_target(
     cwd: &mut Option<Arc<str>>,
     env: &Env,
     result: &mut ParseResult,
+    allow_process_env: bool,
 ) {
-    match expand_path_with_limit(Some(raw_target), env, MAX_CWD_BYTES) {
+    match expand_path_with_limit(Some(raw_target), env, MAX_CWD_BYTES, allow_process_env) {
         VarExpandResult::LimitExceeded => {
             *cwd = None;
             result.mark_unparseable("working directory path exceeds MAX_CWD_BYTES");
@@ -2719,6 +2812,7 @@ fn update_cwd(
     env: &Env,
     dir_stack: &mut Vec<Option<Arc<str>>>,
     result: &mut ParseResult,
+    allow_process_env: bool,
 ) {
     let cmd = seg[0].as_str();
     match cmd {
@@ -2742,7 +2836,7 @@ fn update_cwd(
             match target {
                 None => {
                     // Bare `cd`: resolve to `HOME` (or `None` if unset/unknown/empty).
-                    match lookup_var("HOME", env).filter(|h| !h.is_empty()) {
+                    match lookup_var("HOME", env, allow_process_env).filter(|h| !h.is_empty()) {
                         Some(h) if h.len() > MAX_CWD_BYTES => {
                             *cwd = None;
                             result.mark_unparseable("HOME working directory exceeds MAX_CWD_BYTES");
@@ -2768,7 +2862,7 @@ fn update_cwd(
                     *cwd = None;
                 }
                 Some(raw_target) => {
-                    set_cwd_from_target(raw_target, cwd, env, result);
+                    set_cwd_from_target(raw_target, cwd, env, result, allow_process_env);
                 }
             }
         }
@@ -2824,7 +2918,13 @@ fn unwrap_wrappers(
             if !record_prefix_assign(assigns, assign_bytes, &name_owned, &val_owned, result) {
                 return false;
             }
-            let expanded = eval_assignment_value(&name_owned, &val_owned, is_append, cmd_env);
+            let expanded = eval_assignment_value(
+                &name_owned,
+                &val_owned,
+                is_append,
+                cmd_env,
+                budget.allow_process_env,
+            );
             if !env_set(cmd_env, name_owned, expanded, result, budget) {
                 return false;
             }
@@ -2849,7 +2949,15 @@ fn unwrap_wrappers(
                     if opt == "--" {
                         break;
                     }
-                    if !parse_sudo_doas_opt(&opt, is_doas, seg, cmd_cwd, cmd_env, result) {
+                    if !parse_sudo_doas_opt(
+                        &opt,
+                        is_doas,
+                        seg,
+                        cmd_cwd,
+                        cmd_env,
+                        result,
+                        budget.allow_process_env,
+                    ) {
                         return false;
                     }
                 }
@@ -2890,7 +2998,7 @@ fn unwrap_wrappers(
                             continue;
                         }
                         if let Some(dir) = first.strip_prefix("--chdir=") {
-                            apply_chdir(dir, cmd_cwd, cmd_env, result);
+                            apply_chdir(dir, cmd_cwd, cmd_env, result, budget.allow_process_env);
                             if result.unparseable {
                                 return false;
                             }
@@ -2901,7 +3009,7 @@ fn unwrap_wrappers(
                                 result.mark_unparseable("missing env --chdir argument");
                                 return false;
                             };
-                            apply_chdir(&dir, cmd_cwd, cmd_env, result);
+                            apply_chdir(&dir, cmd_cwd, cmd_env, result, budget.allow_process_env);
                             if result.unparseable {
                                 return false;
                             }
@@ -2982,13 +3090,25 @@ fn unwrap_wrappers(
                                     'C' => {
                                         let rest = chars.as_str();
                                         if !rest.is_empty() {
-                                            apply_chdir(rest, cmd_cwd, cmd_env, result);
+                                            apply_chdir(
+                                                rest,
+                                                cmd_cwd,
+                                                cmd_env,
+                                                result,
+                                                budget.allow_process_env,
+                                            );
                                         } else {
                                             let Some(dir) = take_wrapper_arg(seg, result) else {
                                                 result.mark_unparseable("missing env -C argument");
                                                 return false;
                                             };
-                                            apply_chdir(&dir, cmd_cwd, cmd_env, result);
+                                            apply_chdir(
+                                                &dir,
+                                                cmd_cwd,
+                                                cmd_env,
+                                                result,
+                                                budget.allow_process_env,
+                                            );
                                         }
                                         if result.unparseable {
                                             return false;
@@ -3049,8 +3169,13 @@ fn unwrap_wrappers(
                         ) {
                             return false;
                         }
-                        let expanded =
-                            eval_assignment_value(&name_owned, &val_owned, is_append, cmd_env);
+                        let expanded = eval_assignment_value(
+                            &name_owned,
+                            &val_owned,
+                            is_append,
+                            cmd_env,
+                            budget.allow_process_env,
+                        );
                         if !env_set(cmd_env, name_owned, expanded, result, budget) {
                             return false;
                         }
@@ -3543,8 +3668,14 @@ fn split_env_s_arg(val: &str, seg: &mut Vec<(String, bool)>, result: &mut ParseR
     }
 }
 
-fn apply_chdir(dir: &str, cmd_cwd: &mut Option<Arc<str>>, cmd_env: &Env, result: &mut ParseResult) {
-    set_cwd_from_target(dir, cmd_cwd, cmd_env, result);
+fn apply_chdir(
+    dir: &str,
+    cmd_cwd: &mut Option<Arc<str>>,
+    cmd_env: &Env,
+    result: &mut ParseResult,
+    allow_process_env: bool,
+) {
+    set_cwd_from_target(dir, cmd_cwd, cmd_env, result, allow_process_env);
 }
 
 /// Validate and consume one `sudo`/`doas` option token (and its following arg if needed).
@@ -3556,6 +3687,7 @@ fn parse_sudo_doas_opt(
     cmd_cwd: &mut Option<Arc<str>>,
     cmd_env: &Env,
     result: &mut ParseResult,
+    allow_process_env: bool,
 ) -> bool {
     if let Some(long) = opt.strip_prefix("--") {
         if is_doas {
@@ -3564,7 +3696,7 @@ fn parse_sudo_doas_opt(
         }
         if let Some((name, val)) = long.split_once('=') {
             if name == "chdir" {
-                apply_chdir(val, cmd_cwd, cmd_env, result);
+                apply_chdir(val, cmd_cwd, cmd_env, result, allow_process_env);
                 return !result.unparseable;
             }
             if matches!(
@@ -3591,7 +3723,7 @@ fn parse_sudo_doas_opt(
                 result.mark_unparseable("missing argument for sudo '--chdir'");
                 return false;
             };
-            apply_chdir(&dir, cmd_cwd, cmd_env, result);
+            apply_chdir(&dir, cmd_cwd, cmd_env, result, allow_process_env);
             return !result.unparseable;
         }
         if matches!(
@@ -3668,13 +3800,13 @@ fn parse_sudo_doas_opt(
                 'D' => {
                     let rest = chars.as_str();
                     if !rest.is_empty() {
-                        apply_chdir(rest, cmd_cwd, cmd_env, result);
+                        apply_chdir(rest, cmd_cwd, cmd_env, result, allow_process_env);
                     } else {
                         let Some(dir) = take_wrapper_arg(seg, result) else {
                             result.mark_unparseable("missing sudo '-D' argument");
                             return false;
                         };
-                        apply_chdir(&dir, cmd_cwd, cmd_env, result);
+                        apply_chdir(&dir, cmd_cwd, cmd_env, result, allow_process_env);
                     }
                     if result.unparseable {
                         return false;

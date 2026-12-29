@@ -32,6 +32,27 @@ const CONTENT_INPUT_KEYS: &[&str] = &[
     "text",
 ];
 
+/// Options controlling policy evaluation behaviour for callers such as `agent-guard mcp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvaluateOptions {
+    /// When `true`, matching external subprocess policy plugins are not executed,
+    /// while still preserving `has_matching_plugin` semantics (disabling `fast_allow`
+    /// bypasses and recording skipped plugin IDs on [`EvaluationReport`]).
+    pub skip_plugins: bool,
+    /// When `false`, shell parsing and path expansion do not fall back to the host
+    /// process environment (`std::env::var` / `HOME`).
+    pub allow_process_env: bool,
+}
+
+impl Default for EvaluateOptions {
+    fn default() -> Self {
+        Self {
+            skip_plugins: false,
+            allow_process_env: true,
+        }
+    }
+}
+
 /// Compiled policy evaluation engine.
 #[derive(Default)]
 pub struct Engine {
@@ -72,6 +93,16 @@ impl Engine {
     /// Evaluate a normalised [`HookRequest`] and return a structured [`EvaluationReport`]
     /// containing both the [`Decision`] and attribution metadata for audit/diagnostics.
     pub fn evaluate_with_report(&self, request: &HookRequest) -> EvaluationReport {
+        self.evaluate_with_options(request, EvaluateOptions::default())
+    }
+
+    /// Evaluate a normalised [`HookRequest`] with explicit execution options (for example,
+    /// skipping external policy plugins or disabling host environment fallback in MCP dry-runs).
+    pub fn evaluate_with_options(
+        &self,
+        request: &HookRequest,
+        opts: EvaluateOptions,
+    ) -> EvaluationReport {
         let mut deny: Option<ReasonHit> = None;
         let mut block_stop: Option<BlockStopHit> = None;
         let mut ask: Option<ReasonHit> = None;
@@ -81,12 +112,24 @@ impl Engine {
         let mut explicit_allow_plugin: Option<String> = None;
 
         let raw_command = protocol::command_of(&request.tool_input);
-        let parsed: Option<ParseResult> = raw_command
-            .as_deref()
-            .map(|cmd| parse::parse_shell_command(cmd, Some(&request.cwd), None));
+        let parsed: Option<ParseResult> = raw_command.as_deref().map(|cmd| {
+            parse::parse_shell_command_with_env_fallback(
+                cmd,
+                Some(&request.cwd),
+                None,
+                opts.allow_process_env,
+            )
+        });
         let unparseable = parsed.as_ref().is_some_and(|p| p.unparseable);
 
-        let has_matching_plugin = self.config.plugins.iter().any(|p| p.matches(request));
+        let matching_plugins: Vec<String> = self
+            .config
+            .plugins
+            .iter()
+            .filter(|p| p.matches(request))
+            .map(|p| p.id.clone())
+            .collect();
+        let has_matching_plugin = !matching_plugins.is_empty();
         let static_eval = self.evaluate_static_checks(
             request,
             raw_command.as_deref(),
@@ -103,6 +146,7 @@ impl Engine {
                 gate_id: None,
                 rule_reason: None,
                 unparseable,
+                skipped_plugins: Vec::new(),
             };
         }
         if let Some(hit) = static_eval.deny {
@@ -130,12 +174,17 @@ impl Engine {
                 gate_id: None,
                 rule_reason,
                 unparseable,
+                skipped_plugins: Vec::new(),
             };
         }
 
-        // Evaluate matching external subprocess policy plugins within a shared wall-clock budget.
+        // Evaluate matching external subprocess policy plugins within a shared wall-clock budget,
+        // unless the caller explicitly requested plugin skipping (e.g. MCP dry-run).
         let is_stop = request.event == HookEvent::Stop;
-        if has_matching_plugin {
+        let mut skipped_plugins = Vec::new();
+        if has_matching_plugin && opts.skip_plugins {
+            skipped_plugins = matching_plugins;
+        } else if has_matching_plugin {
             let plugin_budget_deadline = std::time::Instant::now()
                 + std::time::Duration::from_millis(plugin::MAX_TOTAL_PLUGIN_BUDGET_MS);
             match plugin::build_plugin_payload(request, parsed.as_ref()) {
@@ -262,6 +311,7 @@ impl Engine {
                 gate_id: None,
                 rule_reason,
                 unparseable,
+                skipped_plugins,
             }
         } else if let Some(hit) = block_stop {
             EvaluationReport {
@@ -276,6 +326,7 @@ impl Engine {
                 gate_id: hit.gate_id,
                 rule_reason: None,
                 unparseable,
+                skipped_plugins,
             }
         } else if let Some(hit) = ask {
             let rule_reason = (hit.source == DecisionSource::Rule).then(|| hit.reason.clone());
@@ -288,6 +339,7 @@ impl Engine {
                 gate_id: None,
                 rule_reason,
                 unparseable,
+                skipped_plugins,
             }
         } else if let Some(rw) = rewrite {
             // Re-evaluate the rewritten input against all built-in guards and declarative rules
@@ -306,9 +358,14 @@ impl Engine {
                 raw: request.raw.clone(),
             };
             let rewritten_cmd = protocol::command_of(&rewritten_req.tool_input);
-            let rewritten_parsed = rewritten_cmd
-                .as_deref()
-                .map(|cmd| parse::parse_shell_command(cmd, Some(&rewritten_req.cwd), None));
+            let rewritten_parsed = rewritten_cmd.as_deref().map(|cmd| {
+                parse::parse_shell_command_with_env_fallback(
+                    cmd,
+                    Some(&rewritten_req.cwd),
+                    None,
+                    opts.allow_process_env,
+                )
+            });
             let rw_unparseable =
                 unparseable || rewritten_parsed.as_ref().is_some_and(|p| p.unparseable);
             let rw_eval = self.evaluate_static_checks(
@@ -328,6 +385,7 @@ impl Engine {
                     gate_id: None,
                     rule_reason,
                     unparseable: rw_unparseable,
+                    skipped_plugins,
                 }
             } else if let Some(hit) = rw_eval.ask {
                 let rule_reason = (hit.source == DecisionSource::Rule).then(|| hit.reason.clone());
@@ -340,6 +398,7 @@ impl Engine {
                     gate_id: None,
                     rule_reason,
                     unparseable: rw_unparseable,
+                    skipped_plugins,
                 }
             } else {
                 EvaluationReport {
@@ -354,6 +413,7 @@ impl Engine {
                     gate_id: None,
                     rule_reason: None,
                     unparseable: rw_unparseable,
+                    skipped_plugins,
                 }
             }
         } else if !contexts.is_empty() {
@@ -386,6 +446,7 @@ impl Engine {
                 gate_id: None,
                 rule_reason,
                 unparseable,
+                skipped_plugins,
             }
         } else if let Some(rule_id) = explicit_allow_rule {
             EvaluationReport {
@@ -397,6 +458,7 @@ impl Engine {
                 gate_id: None,
                 rule_reason: None,
                 unparseable,
+                skipped_plugins,
             }
         } else if let Some(plugin_id) = explicit_allow_plugin {
             EvaluationReport {
@@ -408,6 +470,7 @@ impl Engine {
                 gate_id: None,
                 rule_reason: None,
                 unparseable,
+                skipped_plugins,
             }
         } else {
             EvaluationReport {
@@ -419,6 +482,7 @@ impl Engine {
                 gate_id: None,
                 rule_reason: None,
                 unparseable,
+                skipped_plugins,
             }
         }
     }
@@ -693,7 +757,8 @@ fn command_matches_prefix(cmd: &ParsedCommand, prefix: &[String]) -> bool {
     // Reject any unresolved shell expansions or glob metacharacters in command tokens.
     if cmd.seg.iter().any(|tok| {
         guards::has_unresolved_shell_expansion(tok)
-            || parse::expand_path(Some(tok), &cmd.env).is_none()
+            || parse::expand_path_with_process_env(Some(tok), &cmd.env, cmd.allow_process_env)
+                .is_none()
     }) {
         return false;
     }

@@ -97,7 +97,7 @@ reason = "force push blocked"
 
     let cfg_s = cfg.to_string_lossy().into_owned();
     let requests = vec![
-        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"guard_check_policy","arguments":{}}}),
@@ -115,7 +115,7 @@ reason = "force push blocked"
     assert_eq!(resps.len(), 9);
 
     // 1. initialize
-    assert_eq!(resps[0]["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(resps[0]["result"]["protocolVersion"], "2024-11-05");
     assert_eq!(resps[0]["result"]["serverInfo"]["name"], "agent-guard");
 
     // 2. tools/list
@@ -289,9 +289,12 @@ fn mcp_rejects_invalid_params_unknown_tools_and_malformed_json() {
                 concat!(
                     "{not valid json}\n",
                     "[1,2,3]\n",
+                    "{\"foo\":1}\n",
+                    "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}\n",
                     "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"unknown_tool\"}}\n",
                     "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"guard_check_policy\",\"arguments\":{\"config_path\":\"/etc/passwd\"}}}\n",
                     "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"guard_evaluate\",\"arguments\":{\"tool\":\"Bash\",\"input\":\"not-an-object\"}}}\n",
+                    "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"guard_evaluate\",\"arguments\":{\"tool\":\"Bash\",\"cwd\":null}}}\n",
                 )
                 .as_bytes(),
             )
@@ -303,12 +306,228 @@ fn mcp_rejects_invalid_params_unknown_tools_and_malformed_json() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(lines.len(), 5);
+    assert_eq!(lines.len(), 8);
     assert_eq!(lines[0]["error"]["code"], -32700); // parse error
     assert_eq!(lines[1]["error"]["code"], -32600); // invalid request (batch/non-object)
-    assert_eq!(lines[2]["error"]["code"], -32602); // unknown tool
-    assert_eq!(lines[3]["error"]["code"], -32602); // unknown arg rejected
-    assert_eq!(lines[4]["error"]["code"], -32602); // wrong arg type
+    assert_eq!(lines[2]["error"]["code"], -32600); // malformed object without id
+    assert_eq!(lines[2]["id"], Value::Null);
+    assert_eq!(lines[3]["error"]["code"], -32600); // id: null forbidden by MCP
+    assert_eq!(lines[4]["error"]["code"], -32602); // unknown tool
+    assert_eq!(lines[5]["error"]["code"], -32602); // unknown arg rejected
+    assert_eq!(lines[6]["error"]["code"], -32602); // wrong arg type
+    assert_eq!(lines[7]["error"]["code"], -32602); // explicit null for string arg rejected
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_evaluate_never_leaks_server_environment_variables_or_home() {
+    let dir = unique_dir("env-canary");
+    let cfg = dir.join("agent-guard.toml");
+    fs::write(
+        &cfg,
+        r#"
+version = 1
+
+[builtins.secret_read]
+enabled = true
+action = "deny"
+"#,
+    )
+    .unwrap();
+    let cfg_s = cfg.to_string_lossy().into_owned();
+    let canary = "sk-mcp-env-canary-987654321";
+    let home_canary = "/home/mcp-secret-home-canary-12345";
+
+    let mut cmd = Command::new(bin());
+    cmd.args(["mcp", "--config", &cfg_s])
+        .env("PROBE_CANARY_VAR", canary)
+        .env("HOME", home_canary)
+        .env_remove("AGENT_GUARD_POLICY_DIRS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        let reqs = [
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"guard_evaluate","arguments":{"tool":"Bash","input":{"command":"cd /$PROBE_CANARY_VAR"},"cwd":"/workspace"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"guard_evaluate","arguments":{"tool":"Bash","input":{"command":"cat $PROBE_CANARY_VAR/.env"},"cwd":"/workspace"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"guard_evaluate","arguments":{"tool":"Read","input":{"file_path":"~/.env"},"cwd":"/workspace"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"guard_evaluate","arguments":{"tool":"Bash","input":{"command":"cd ~"},"cwd":"/workspace"}}}),
+        ];
+        for r in reqs {
+            writeln!(stdin, "{}", serde_json::to_string(&r).unwrap()).unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains(canary),
+        "MCP response leaked server env var canary: {stdout}"
+    );
+    assert!(
+        !stdout.contains(home_canary),
+        "MCP response leaked server HOME canary: {stdout}"
+    );
+
+    let resps: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resps.len(), 4);
+    assert_eq!(
+        resps[0]["result"]["structuredContent"]["parsed_commands"][0]["cwd"],
+        Value::Null
+    );
+    assert_eq!(resps[1]["result"]["structuredContent"]["decision"], "deny");
+    assert_eq!(resps[2]["result"]["structuredContent"]["decision"], "deny");
+    assert_eq!(
+        resps[3]["result"]["structuredContent"]["parsed_commands"][0]["cwd"],
+        Value::Null
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_skip_plugins_preserves_fast_allow_parity_and_reports_skipped_plugins() {
+    let dir = unique_dir("fast-allow-parity");
+    let cfg = dir.join("agent-guard.toml");
+    fs::write(
+        &cfg,
+        r#"
+version = 1
+
+[defaults]
+fast_allow_commands = ["git"]
+
+[[rules]]
+id = "deny-push"
+priority = 100
+tools = ["Bash"]
+command_head = ["git"]
+command_regex = "\\bpush\\b"
+action = "deny"
+reason = "push blocked"
+
+[[plugins]]
+id = "audit-plugin"
+events = ["PreToolUse"]
+tools = ["Bash"]
+command = "/bin/sh"
+args = ["-c", "exit 1"]
+timeout_ms = 500
+on_error = "ask"
+"#,
+    )
+    .unwrap();
+    let cfg_s = cfg.to_string_lossy().into_owned();
+
+    // Verify live hook denies `git push origin main`.
+    let hook_payload = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "git push origin main"},
+        "cwd": "/workspace"
+    });
+    let mut hook_cmd = Command::new(bin());
+    hook_cmd
+        .args(["--config", &cfg_s, "--flavour", "decision"])
+        .env_remove("AGENT_GUARD_POLICY_DIRS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut hook_child = hook_cmd.spawn().unwrap();
+    {
+        let mut stdin = hook_child.stdin.take().unwrap();
+        stdin
+            .write_all(serde_json::to_string(&hook_payload).unwrap().as_bytes())
+            .unwrap();
+    }
+    let hook_out = hook_child.wait_with_output().unwrap();
+    let hook_json: Value = serde_json::from_slice(&hook_out.stdout).unwrap();
+    assert_eq!(hook_json["decision"], "deny");
+
+    // MCP default (plugins skipped) MUST also deny `git push origin main` (not fast-allow it),
+    // and for an allowed command (`git status`) MUST report `audit-plugin` in `skipped_plugins`.
+    let (code, resps, _) = run_mcp_session(
+        &["--config", &cfg_s],
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"guard_evaluate","arguments":{"tool":"Bash","input":{"command":"git push origin main"},"cwd":"/workspace"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"guard_evaluate","arguments":{"tool":"Bash","input":{"command":"git status"},"cwd":"/workspace"}}}),
+        ],
+    );
+    assert_eq!(code, 0);
+    let push_eval = &resps[0]["result"]["structuredContent"];
+    assert_eq!(push_eval["decision"], "deny");
+    assert_eq!(push_eval["source"], "rule");
+    assert_eq!(push_eval["rule_id"], "deny-push");
+
+    let status_eval = &resps[1]["result"]["structuredContent"];
+    assert_eq!(status_eval["decision"], "allow");
+    assert_eq!(status_eval["plugins_skipped"], true);
+    assert_eq!(status_eval["skipped_plugins"], json!(["audit-plugin"]));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_annotations_reflect_allow_plugins_and_config_errors_are_sanitised() {
+    let dir = unique_dir("annotations-and-err");
+    let bad_cfg = dir.join("bad.toml");
+    fs::write(
+        &bad_cfg,
+        "version = 1\n[[plugins]]\nid = \"p\"\ncommand = [\"secret-token-arg\"]\nbad_field = [\n",
+    )
+    .unwrap();
+    let bad_s = bad_cfg.to_string_lossy().into_owned();
+
+    // 1. Default mode: guard_evaluate is readOnlyHint=true, openWorldHint=false;
+    //    TOML parse error does not leak multi-line source excerpt.
+    let (code, resps, _) = run_mcp_session(
+        &["--config", &bad_s],
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"guard_check_policy"}}),
+        ],
+    );
+    assert_eq!(code, 0);
+    let tools = resps[0]["result"]["tools"].as_array().unwrap();
+    let eval_tool = tools
+        .iter()
+        .find(|t| t["name"] == "guard_evaluate")
+        .unwrap();
+    assert_eq!(eval_tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(eval_tool["annotations"]["openWorldHint"], false);
+
+    let check = &resps[1]["result"]["structuredContent"];
+    assert_eq!(check["valid"], false);
+    let err_str = check["error"].as_str().unwrap();
+    assert!(
+        !err_str.contains("secret-token-arg"),
+        "leaked TOML line: {err_str}"
+    );
+    assert!(
+        !err_str.contains('\n'),
+        "error should be single-line: {err_str}"
+    );
+
+    // 2. With --allow-plugins: guard_evaluate flips readOnlyHint=false, openWorldHint=true.
+    let (code2, resps2, _) = run_mcp_session(
+        &["--config", &bad_s, "--allow-plugins"],
+        &[json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})],
+    );
+    assert_eq!(code2, 0);
+    let tools2 = resps2[0]["result"]["tools"].as_array().unwrap();
+    let eval_tool2 = tools2
+        .iter()
+        .find(|t| t["name"] == "guard_evaluate")
+        .unwrap();
+    assert_eq!(eval_tool2["annotations"]["readOnlyHint"], false);
+    assert_eq!(eval_tool2["annotations"]["openWorldHint"], true);
 
     let _ = fs::remove_dir_all(&dir);
 }

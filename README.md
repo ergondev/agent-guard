@@ -162,7 +162,7 @@ agent-guard mcp --config ~/.config/agent-guard/agent-guard.toml
 
 Exposed MCP tools:
 - `guard_check_policy`: validate the active layered policy configuration and report layer summaries, defaults, built-in guards, and rule/plugin counts.
-- `guard_evaluate`: dry-run a tool call (`event`, `tool`, `input`, optional `cwd`, optional `skip_plugins`) against the policy engine without writing to the audit log. External subprocess plugins are disabled by default unless the server is launched with `--allow-plugins`.
+- `guard_evaluate`: dry-run a tool call (`event`, `tool`, `input`, optional `cwd`, optional `skip_plugins`) against the policy engine without writing to the audit log. Host process environment fallback (`std::env::var` / `~` expansion) is disabled in MCP dry-runs so server environment variables are never exposed. External subprocess plugins are disabled by default unless the server is launched with `--allow-plugins` (skipped matching plugin IDs are reported in `skipped_plugins`, and matching plugins still disable `fast_allow` shortcuts to match live hook decisions). When `--allow-plugins` is enabled, plugins receive an empty `raw: {}` object, so plugins inspecting `raw` may differ from live hooks.
 - `guard_explain`: inspect active rules (or a specific `rule_id`), built-in guards, and registered policy plugins.
 - `guard_providers`: list supported providers from `manifest.json` (plus any startup `--manifest` / `--manifest-overlay` / `$AGENT_GUARD_MANIFEST_OVERLAYS`).
 

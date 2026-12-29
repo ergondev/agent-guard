@@ -16,10 +16,11 @@
 //! - Stdin lines are read with a strict 1 MiB byte cap so an unterminated or oversized stream
 //!   cannot exhaust memory.
 
+use crate::audit::DecisionSource;
 use crate::config::{
     CompiledConfig, CompiledRule, GuardAction, RuleAction, RuleEvent, UnparseableAction,
 };
-use crate::engine::Engine;
+use crate::engine::{Engine, EvaluateOptions};
 use crate::hookgen;
 use crate::parse;
 use crate::plugin::{CompiledPlugin, PluginOnError};
@@ -33,7 +34,7 @@ use std::path::PathBuf;
 pub const MAX_MCP_MESSAGE_BYTES: usize = 1_048_576;
 
 /// Supported MCP protocol versions (newest first).
-const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 
 /// JSON-RPC 2.0 standard error codes.
@@ -41,6 +42,7 @@ const ERR_PARSE: i64 = -32700;
 const ERR_INVALID_REQUEST: i64 = -32600;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_INVALID_PARAMS: i64 = -32602;
+const ERR_INTERNAL: i64 = -32603;
 
 /// Maximum parsed command summaries returned by `guard_evaluate`.
 const MAX_PARSED_COMMAND_SUMMARIES: usize = 64;
@@ -138,8 +140,20 @@ pub fn serve_io<R: BufRead, W: Write>(
                 if text.trim().is_empty() {
                     continue;
                 }
-                if let Some(resp) = handle_jsonrpc_line(text, opts) {
-                    write_frame(writer, &resp)?;
+                let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handle_jsonrpc_line(text, opts)
+                }));
+                match handled {
+                    Ok(Some(resp)) => write_frame(writer, &resp)?,
+                    Ok(None) => {}
+                    Err(_) => {
+                        let err = jsonrpc_error(
+                            Value::Null,
+                            ERR_INTERNAL,
+                            "internal error handling JSON-RPC request",
+                        );
+                        write_frame(writer, &err)?;
+                    }
                 }
             }
         }
@@ -177,36 +191,33 @@ pub fn handle_jsonrpc_line(line: &str, opts: &McpServerOptions) -> Option<Value>
     };
 
     // Determine whether this is a notification (no `id` key) or a request.
+    // MCP forbids `id: null` on requests.
     let id = match obj.get("id") {
         None => None,
-        Some(v @ (Value::String(_) | Value::Number(_) | Value::Null)) => Some(v.clone()),
+        Some(v @ (Value::String(_) | Value::Number(_))) => Some(v.clone()),
         Some(_) => {
             return Some(jsonrpc_error(
                 Value::Null,
                 ERR_INVALID_REQUEST,
-                "JSON-RPC 'id' must be a string, number, or null",
+                "JSON-RPC 'id' must be a string or number",
             ));
         }
     };
 
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return id.map(|req_id| {
-            jsonrpc_error(
-                req_id,
-                ERR_INVALID_REQUEST,
-                "JSON-RPC 'jsonrpc' field must be \"2.0\"",
-            )
-        });
+        return Some(jsonrpc_error(
+            id.unwrap_or(Value::Null),
+            ERR_INVALID_REQUEST,
+            "JSON-RPC 'jsonrpc' field must be \"2.0\"",
+        ));
     }
 
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return id.map(|req_id| {
-            jsonrpc_error(
-                req_id,
-                ERR_INVALID_REQUEST,
-                "JSON-RPC 'method' must be a string",
-            )
-        });
+        return Some(jsonrpc_error(
+            id.unwrap_or(Value::Null),
+            ERR_INVALID_REQUEST,
+            "JSON-RPC 'method' must be a string",
+        ));
     };
 
     // JSON-RPC 2.0: notifications have no `id` and MUST NOT receive a response.
@@ -218,7 +229,7 @@ pub fn handle_jsonrpc_line(line: &str, opts: &McpServerOptions) -> Option<Value>
         "ping" => Some(jsonrpc_result(req_id, json!({}))),
         "tools/list" => Some(jsonrpc_result(
             req_id,
-            json!({ "tools": tool_definitions() }),
+            json!({ "tools": tool_definitions(opts) }),
         )),
         "tools/call" => Some(handle_tools_call(req_id, params, opts)),
         other => Some(jsonrpc_error(
@@ -256,13 +267,23 @@ fn handle_initialize(id: Value, params: Option<&Value>) -> Value {
     )
 }
 
-fn tool_definitions() -> Value {
+fn tool_definitions(opts: &McpServerOptions) -> Value {
     let readonly_annotations = json!({
         "readOnlyHint": true,
         "destructiveHint": false,
         "idempotentHint": true,
         "openWorldHint": false
     });
+    let evaluate_annotations = if opts.allow_plugins {
+        json!({
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": true
+        })
+    } else {
+        readonly_annotations.clone()
+    };
 
     json!([
         {
@@ -277,7 +298,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "guard_evaluate",
-            "description": "Dry-run a tool call against the active agent-guard policy engine and return the structured decision, attribution, reason, parsed command summary, and unparseable flag without writing to the audit log.",
+            "description": "Dry-run a tool call against the active agent-guard policy engine and return the structured decision, attribution, reason, skipped matching plugins, parsed command summary, and unparseable flag without writing to the audit log. Process environment variable fallback is disabled during MCP dry-runs, and plugins (when enabled with --allow-plugins) receive an empty raw object.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -287,7 +308,7 @@ fn tool_definitions() -> Value {
                     },
                     "tool": {
                         "type": "string",
-                        "description": "Tool name being evaluated (e.g. Bash, Read, Write, Edit). Optional for Stop/SessionStart/PreInvocation events."
+                        "description": "Tool name being evaluated (e.g. Bash, Read, Write, Edit). Required for PreToolUse (the default event), PostToolUse, and PostToolUseFailure; optional for Stop, SessionStart, and PreInvocation."
                     },
                     "input": {
                         "type": "object",
@@ -304,7 +325,7 @@ fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             },
-            "annotations": readonly_annotations
+            "annotations": evaluate_annotations
         },
         {
             "name": "guard_explain",
@@ -402,7 +423,7 @@ fn reject_unknown_keys(args: &Map<String, Value>, allowed: &[&str]) -> Result<()
 
 fn optional_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, String> {
     match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
         Some(_) => Err(format!("argument '{key}' must be a string")),
     }
@@ -410,10 +431,16 @@ fn optional_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<Option<&'
 
 fn optional_bool(args: &Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
     match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
+        None => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
         Some(_) => Err(format!("argument '{key}' must be a boolean")),
     }
+}
+
+/// Strip multi-line TOML source excerpts from configuration errors so raw policy
+/// lines (such as plugin command arguments) are never echoed to MCP clients.
+fn sanitise_config_error(err: &str) -> String {
+    err.lines().next().unwrap_or(err).trim().to_string()
 }
 
 fn tool_check_policy(args: &Map<String, Value>, opts: &McpServerOptions) -> Result<Value, String> {
@@ -440,7 +467,7 @@ fn tool_check_policy(args: &Map<String, Value>, opts: &McpServerOptions) -> Resu
         })),
         Err(err) => Ok(json!({
             "valid": false,
-            "error": err,
+            "error": sanitise_config_error(&err),
         })),
     }
 }
@@ -463,7 +490,7 @@ fn tool_evaluate(
     }
 
     let mut input_map = match args.get("input") {
-        None | Some(Value::Null) => Map::new(),
+        None => Map::new(),
         Some(Value::Object(m)) => m.clone(),
         Some(_) => return Err("argument 'input' must be a JSON object".into()),
     };
@@ -489,18 +516,15 @@ fn tool_evaluate(
     }
     let skip_plugins = skip_plugins_arg.unwrap_or(!opts.allow_plugins);
 
-    let mut cfg = match policy_pack::load_layered_config(&opts.load_opts) {
+    let cfg = match policy_pack::load_layered_config(&opts.load_opts) {
         Ok(c) => c,
         Err(err) => {
             return Ok((
-                json!({ "error": format!("failed to load policy: {err}") }),
+                json!({ "error": format!("failed to load policy: {}", sanitise_config_error(&err)) }),
                 true,
             ));
         }
     };
-    if skip_plugins {
-        cfg.plugins.clear();
-    }
 
     let request = HookRequest {
         event,
@@ -512,7 +536,8 @@ fn tool_evaluate(
     };
 
     let parsed_commands = protocol::command_of(&request.tool_input).map(|cmd| {
-        let parsed = parse::parse_shell_command(&cmd, Some(&request.cwd), None);
+        let parsed =
+            parse::parse_shell_command_with_env_fallback(&cmd, Some(&request.cwd), None, false);
         parsed
             .commands
             .iter()
@@ -528,15 +553,26 @@ fn tool_evaluate(
     });
 
     let engine = Engine::new(cfg);
-    let report = engine.evaluate_with_report(&request);
+    let report = engine.evaluate_with_options(
+        &request,
+        EvaluateOptions {
+            skip_plugins,
+            allow_process_env: false,
+        },
+    );
 
-    let (reason, context) = match &report.decision {
-        Decision::Allow => (None, None),
-        Decision::Deny { reason }
-        | Decision::Ask { reason }
-        | Decision::Rewrite { reason, .. }
-        | Decision::BlockStop { reason, .. } => (Some(reason.as_str()), None),
-        Decision::Context { context } => (None, Some(context.as_str())),
+    let (reason, context) = if report.source == DecisionSource::Builtin {
+        // Use the static built-in guard reason so host paths (e.g. expanded `~`) never leak.
+        (report.audit_reason(), None)
+    } else {
+        match &report.decision {
+            Decision::Allow => (None, None),
+            Decision::Deny { reason }
+            | Decision::Ask { reason }
+            | Decision::Rewrite { reason, .. }
+            | Decision::BlockStop { reason, .. } => (Some(reason.clone()), None),
+            Decision::Context { context } => (None, Some(context.as_str())),
+        }
     };
 
     Ok((
@@ -551,6 +587,7 @@ fn tool_evaluate(
             "context": context,
             "unparseable": report.unparseable,
             "plugins_skipped": skip_plugins,
+            "skipped_plugins": report.skipped_plugins,
             "parsed_commands": parsed_commands,
         }),
         false,
@@ -571,7 +608,7 @@ fn tool_explain(
         Ok(c) => c,
         Err(err) => {
             return Ok((
-                json!({ "error": format!("failed to load policy: {err}") }),
+                json!({ "error": format!("failed to load policy: {}", sanitise_config_error(&err)) }),
                 true,
             ));
         }
@@ -825,7 +862,7 @@ mod tests {
     fn initialize_ping_notifications_and_unknown_method() {
         let opts = McpServerOptions::default();
         let input = concat!(
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n",
             "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
             "{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"ping\"}\n",
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"unknown/method\"}\n",
@@ -840,7 +877,7 @@ mod tests {
         // Notification produces no response -> exactly 3 responses.
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0]["id"], 1);
-        assert_eq!(lines[0]["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(lines[0]["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(lines[0]["result"]["serverInfo"]["name"], "agent-guard");
         assert_eq!(lines[1]["id"], "p1");
         assert_eq!(lines[1]["result"], json!({}));
