@@ -63,6 +63,8 @@ pub struct EvaluationReport {
     /// Never populated from external plugins, parser errors, or built-in path details.
     pub rule_reason: Option<String>,
     pub unparseable: bool,
+    /// IDs of matching external policy plugins that were skipped (e.g. MCP dry-run without `--allow-plugins`).
+    pub skipped_plugins: Vec<String>,
 }
 
 impl EvaluationReport {
@@ -507,6 +509,7 @@ mod tests {
             gate_id: None,
             rule_reason: None,
             unparseable: false,
+            skipped_plugins: Vec::new(),
         };
         let event =
             DecisionEvent::from_report(&HookEvent::PreToolUse, "Bash", Flavour::Claude, &report, 1);
@@ -554,6 +557,7 @@ mod tests {
             gate_id: None,
             rule_reason: Some("blocked".into()),
             unparseable: false,
+            skipped_plugins: Vec::new(),
         };
         let event =
             DecisionEvent::from_report(&HookEvent::PreToolUse, "Bash", Flavour::Claude, &report, 2);
@@ -646,6 +650,7 @@ mod tests {
             gate_id: None,
             rule_reason: None,
             unparseable: true,
+            skipped_plugins: Vec::new(),
         };
         assert_eq!(
             unparseable.audit_reason().as_deref(),
@@ -663,6 +668,7 @@ mod tests {
             gate_id: None,
             rule_reason: None,
             unparseable: false,
+            skipped_plugins: Vec::new(),
         };
         assert_eq!(
             builtin.audit_reason().as_deref(),
@@ -680,6 +686,7 @@ mod tests {
             gate_id: None,
             rule_reason: None,
             unparseable: false,
+            skipped_plugins: Vec::new(),
         };
         assert_eq!(
             plugin.audit_reason().as_deref(),

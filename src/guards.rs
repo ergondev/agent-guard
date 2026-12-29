@@ -238,7 +238,9 @@ pub fn extract_tool_paths(request: &HookRequest) -> Vec<String> {
 /// when `cmd.cwd` is unknown (`None`), and flagging unresolved shell expansions
 /// (including variable expansions that introduce whitespace for word-splitting).
 fn resolve_command_arg(raw: &str, cmd: &ParsedCommand) -> ExtractedPath {
-    let Some(expanded) = parse::expand_path(Some(raw), &cmd.env) else {
+    let Some(expanded) =
+        parse::expand_path_with_process_env(Some(raw), &cmd.env, cmd.allow_process_env)
+    else {
         return ExtractedPath::UnresolvedExpansion(raw.to_string());
     };
     if has_unresolved_shell_expansion(&expanded)
@@ -1116,7 +1118,7 @@ fn inspect_git_commit(cmd: &ParsedCommand) -> Option<GitCommitInspection> {
                         opaque_reason: &mut Option<String>,
                         label: &str| {
         if val.contains('$') || val.contains('`') {
-            match parse::expand_path(Some(val), &cmd.env) {
+            match parse::expand_path_with_process_env(Some(val), &cmd.env, cmd.allow_process_env) {
                 Some(expanded) => {
                     messages.push(expanded);
                 }
