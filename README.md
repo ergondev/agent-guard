@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./favicon.svg" alt="agent-guard icon" width="96" height="96" />
+</p>
+
 # agent-guard
 
 A fast, fail-closed policy-enforcement hook engine for coding agents.
